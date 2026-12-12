@@ -1,0 +1,20 @@
+name: Daily Job Fetch (Render Trigger)
+
+on:
+  schedule:
+    - cron: "30 2 * * *" # 08:00 AM IST daily
+  workflow_dispatch:
+
+jobs:
+  trigger-fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake Render & trigger background job fetch
+        run: |
+          if [ -z "${{ secrets.RENDER_APP_URL }}" ] || [ -z "${{ secrets.CRON_SECRET }}" ]; then
+            echo "Set RENDER_APP_URL and CRON_SECRET in repository secrets."
+            exit 1
+          fi
+          curl --fail --retry 3 --retry-delay 10 --max-time 60 \
+            -X POST "${{ secrets.RENDER_APP_URL }}/api/run" \
+            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}"

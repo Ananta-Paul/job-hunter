@@ -1,0 +1,95 @@
+{
+  "search_queries": [
+    "SAP CPI",
+    "SAP Integration",
+    "SAP PI PO",
+    "Integration Developer",
+    "React Next.js Node.js"
+  ],
+  "ibm": {
+    "enabled": true,
+    "queries": ["SAP CPI", "SAP Integration", "Integration Developer", "Full Stack"],
+    "max_per_query": 20
+  },
+  "amazon": {
+    "enabled": true,
+    "queries": ["SAP", "Integration Developer", "Full Stack"],
+    "max_per_query": 20
+  },
+  "google": {
+    "enabled": true,
+    "queries": ["SAP", "Integration", "Software Engineer India"],
+    "max_per_query": 20
+  },
+  "ltimindtree": {
+    "enabled": true,
+    "queries": ["SAP CPI", "SAP", "Integration", "React", "Node"],
+    "max_per_query": 25
+  },
+  "accenture": {
+    "enabled": true,
+    "queries": ["SAP CPI", "SAP Integration Suite", "Full Stack", "React Node"],
+    "applied_facets": {
+      "locationCountry": ["c4f78be1a8f14da0ab49ce1162348a5e"]
+    },
+    "max_per_query": 15,
+    "fetch_details": true
+  },
+  "deloitte": {
+    "enabled": true,
+    "queries": ["SAP CPI", "SAP Integration", "Full Stack", "React Node"],
+    "south_asia_rss": true,
+    "usi_portal": true,
+    "max_per_query": 20
+  },
+  "capgemini": {
+    "enabled": true,
+    "country_code": "en-in",
+    "queries": ["SAP CPI", "SAP Integration", "Full Stack", "React"],
+    "max_per_query": 20,
+    "fetch_details": true
+  },
+  "pwc": {
+    "enabled": true,
+    "queries": ["SAP CPI", "SAP Integration", "Full Stack", "React"],
+    "max_per_query": 15,
+    "fetch_details": true
+  },
+  "kpmg": {
+    "enabled": true,
+    "site_number": "CX_3",
+    "queries": ["SAP CPI", "SAP Integration", "Full Stack", "React"],
+    "max_per_query": 15,
+    "fetch_details": true
+  },
+  "infosys": {
+    "enabled": false,
+    "note": "career.infosys.com returns HTTP 403 (Akamai WAF) to automated HTTP clients; use manual/browser search on career.infosys.com",
+    "queries": ["SAP CPI", "Full Stack"],
+    "max_per_query": 15
+  },
+  "greenhouse_boards": [
+    { "company": "Databricks", "slug": "databricks" },
+    { "company": "Stripe", "slug": "stripe" },
+    { "company": "Cloudflare", "slug": "cloudflare" },
+    { "company": "GitLab", "slug": "gitlab" },
+    { "company": "Adyen", "slug": "adyen" },
+    { "company": "MongoDB", "slug": "mongodb" },
+    { "company": "Canonical", "slug": "canonical" }
+  ],
+  "remotive": {
+    "enabled": true,
+    "queries": ["SAP", "Integration", "React", "Node.js"]
+  },
+  "arbeitnow": {
+    "enabled": true,
+    "max_pages": 2
+  },
+  "jobicy": {
+    "enabled": true,
+    "tags": ["sap", "integration", "react", "nodejs"]
+  },
+  "remoteok": {
+    "enabled": true
+  }
+}

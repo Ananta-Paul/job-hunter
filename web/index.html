@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Job Hunter — Daily Queue</title>
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --surface-2: #1e293b;
+      --border: #263248;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding-bottom: 40px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(15, 23, 42, 0.94);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 16px;
+    }
+    .topbar-row {
+      max-width: 820px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .brand h1 { font-size: 1.05rem; margin: 0; font-weight: 700; }
+    .badge {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--accent);
+      border: 1px solid var(--border);
+    }
+    .top-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+    .container { max-width: 820px; margin: 0 auto; padding: 14px 16px; }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .stat-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 8px;
+      text-align: center;
+    }
+    .stat-val { font-size: 1.25rem; font-weight: 700; color: var(--accent); }
+    .stat-lbl { font-size: 0.72rem; color: var(--muted); }
+    .controls { display: flex; flex-direction: column; gap: 10px; margin-bottom: 14px; }
+    .search-row { display: flex; gap: 8px; }
+    input[type="text"], input[type="password"], input[type="number"], textarea {
+      width: 100%;
+      padding: 11px 13px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 0.95rem;
+      outline: none;
+      font-family: inherit;
+    }
+    textarea { min-height: 82px; resize: vertical; }
+    input:focus, textarea:focus { border-color: var(--accent); }
+    .form-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+    .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+    .field label { font-size: 0.78rem; color: var(--muted); font-weight: 600; }
+    .subcard {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px;
+      margin-bottom: 8px;
+    }
+    @media (max-width: 600px) {
+      .form-grid { grid-template-columns: 1fr; }
+    }
+    .chips { display: flex; gap: 7px; overflow-x: auto; padding-bottom: 2px; scrollbar-width: none; }
+    .chips::-webkit-scrollbar { display: none; }
+    .chip {
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--muted);
+      padding: 7px 12px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip.active {
+      background: rgba(56, 189, 248, 0.16);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+    button {
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      padding: 9px 13px;
+      border-radius: 10px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      cursor: pointer;
+      min-height: 40px;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: #0284c7; border-color: #38bdf8; color: #fff; }
+    .btn-green { background: rgba(52, 211, 153, 0.14); border-color: var(--green); color: var(--green); }
+    .btn-muted { background: var(--surface); color: var(--muted); }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-bottom: 12px;
+    }
+    .card-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+    .card-title { font-size: 1.02rem; font-weight: 700; margin: 2px 0 4px; color: #fff; }
+    .card-meta { font-size: 0.84rem; color: var(--muted); }
+    .score-pill {
+      min-width: 50px;
+      text-align: center;
+      padding: 5px 8px;
+      border-radius: 10px;
+      font-weight: 800;
+      font-size: 0.92rem;
+      background: rgba(56, 189, 248, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+    }
+    .tier-Remote { color: var(--green); border-color: rgba(52, 211, 153, 0.4); background: rgba(52, 211, 153, 0.1); }
+    .tier-Kolkata { color: var(--amber); border-color: rgba(251, 191, 36, 0.4); background: rgba(251, 191, 36, 0.1); }
+    .skills { display: flex; flex-wrap: wrap; gap: 5px; margin: 10px 0; }
+    .skill-tag {
+      font-size: 0.74rem;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: var(--surface-2);
+      color: #cbd5e1;
+    }
+    .desc {
+      font-size: 0.84rem;
+      color: #cbd5e1;
+      margin: 8px 0;
+      display: none;
+      white-space: pre-wrap;
+    }
+    .desc.open { display: block; }
+    .card-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+    .card-actions a.apply-link {
+      flex: 1;
+      min-width: 110px;
+      text-align: center;
+      text-decoration: none;
+      background: #0284c7;
+      color: #fff;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-weight: 700;
+      font-size: 0.88rem;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .subinfo { font-size: 0.78rem; color: var(--muted); margin-bottom: 10px; }
+    .lock-wrap {
+      max-width: 380px;
+      margin: 70px auto;
+      padding: 24px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #1e293b;
+      color: #fff;
+      border: 1px solid var(--accent);
+      padding: 10px 16px;
+      border-radius: 999px;
+      font-size: 0.85rem;
+      font-weight: 600;
+      z-index: 50;
+      display: none;
+    }
+    .hidden { display: none !important; }
+    @media (max-width: 520px) {
+      .stats-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <h1>Job Hunter</h1>
+        <span id="storageBadge" class="badge">...</span>
+      </div>
+      <div id="topActions" class="top-actions hidden">
+        <button id="profileToggleBtn" onclick="toggleProfileView()">Profile</button>
+        <button id="pitchBtn" onclick="copyPitch()">Copy Pitch</button>
+        <button id="fetchBtn" class="btn-primary" onclick="triggerFetch()">Fetch Jobs</button>
+        <button onclick="downloadCsv()">CSV</button>
+        <button id="lockBtn" class="btn-muted hidden" onclick="lockApp()">Lock</button>
+      </div>
+    </div>
+  </header>
+
+  <section id="lockScreen" class="lock-wrap hidden">
+    <h2 style="margin-top:0">Unlock Job Hunter</h2>
+    <p style="color:var(--muted);font-size:0.88rem">Enter your configured <code>APP_PIN</code> to view your shortlist and update applications.</p>
+    <form onsubmit="submitPin(event)" style="display:flex;flex-direction:column;gap:10px">
+      <input id="pinInput" type="password" placeholder="Enter APP_PIN" autocomplete="current-password" required />
+      <button type="submit" class="btn-primary">Unlock</button>
+    </form>
+    <p id="pinErr" style="color:var(--red);font-size:0.84rem;margin-bottom:0"></p>
+  </section>
+
+  <main id="appMain" class="container hidden">
+    <section id="jobsSection">
+      <div id="runBanner" class="subinfo"></div>
+      <div class="stats-grid">
+        <div class="stat-box"><div id="stOpen" class="stat-val">0</div><div class="stat-lbl">Open Queue</div></div>
+        <div class="stat-box"><div id="stRemote" class="stat-val" style="color:var(--green)">0</div><div class="stat-lbl">Remote</div></div>
+        <div class="stat-box"><div id="stKolkata" class="stat-val" style="color:var(--amber)">0</div><div class="stat-lbl">Kolkata</div></div>
+        <div class="stat-box"><div id="stApplied" class="stat-val" style="color:#c084fc">0</div><div class="stat-lbl">Applied</div></div>
+      </div>
+
+      <div class="controls">
+        <div class="search-row">
+          <input id="searchInput" type="text" placeholder="Search SAP CPI, React, Accenture, Bengaluru..." oninput="debouncedLoad()" />
+        </div>
+        <div class="chips" id="statusChips">
+          <button class="chip active" data-status="open" onclick="setStatus('open')">Open Queue</button>
+          <button class="chip" data-status="applied" onclick="setStatus('applied')">Applied</button>
+          <button class="chip" data-status="skipped" onclick="setStatus('skipped')">Skipped</button>
+          <button class="chip" data-status="all" onclick="setStatus('all')">All</button>
+        </div>
+        <div class="chips" id="tierChips">
+          <button class="chip active" data-tier="all" onclick="setTier('all')">All Locations</button>
+          <button class="chip" data-tier="Remote" onclick="setTier('Remote')">Remote</button>
+          <button class="chip" data-tier="Kolkata" onclick="setTier('Kolkata')">Kolkata</button>
+          <button class="chip" data-tier="India / Global" onclick="setTier('India / Global')">India / Global</button>
+          <button class="chip" onclick="quickFilter('sap cpi')">SAP CPI</button>
+          <button class="chip" onclick="quickFilter('react')">React / Full-Stack</button>
+        </div>
+      </div>
+
+      <div id="jobsList"></div>
+    </section>
+
+    <section id="profileSection" class="hidden">
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+          <div>
+            <h2 style="margin:0;font-size:1.1rem">Profile &amp; Matching Settings</h2>
+            <div class="subinfo" style="margin:4px 0 0">Source: <span id="profileSourceBadge" class="badge">...</span></div>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="profileFileInput" type="file" accept=".json,application/json" class="hidden" onchange="handleProfileUpload(event)" />
+            <button class="btn-primary" onclick="document.getElementById('profileFileInput').click()">Upload profile.json</button>
+            <button onclick="downloadProfileJson()">Download JSON</button>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field"><label>Full Name</label><input id="profName" type="text" /></div>
+          <div class="field"><label>Headline</label><input id="profHeadline" type="text" /></div>
+          <div class="field"><label>Email</label><input id="profEmail" type="text" /></div>
+          <div class="field"><label>Phone</label><input id="profPhone" type="text" /></div>
+          <div class="field"><label>Current Location</label><input id="profLocation" type="text" /></div>
+          <div class="field"><label>Current Company</label><input id="profCompany" type="text" /></div>
+          <div class="field"><label>Years of Experience</label><input id="profExp" type="number" step="0.5" min="0" /></div>
+          <div class="field"><label>Min Match Score</label><input id="profMinScore" type="number" min="0" /></div>
+        </div>
+        <div class="field"><label>Education</label><input id="profEducation" type="text" /></div>
+        <div class="field"><label>Summary (also used in Copy Pitch)</label><textarea id="profSummary"></textarea></div>
+        <div class="field"><label>Target Roles (comma-separated)</label><textarea id="profRoles" style="min-height:60px"></textarea></div>
+        <div class="field"><label>Target Companies (comma-separated)</label><textarea id="profCompanies" style="min-height:60px"></textarea></div>
+
+        <h3 style="font-size:0.95rem;margin:14px 0 8px">Location Priority Tiers</h3>
+        <div id="profLocationsContainer"></div>
+
+        <h3 style="font-size:0.95rem;margin:14px 0 8px">Skill Groups &amp; Weights</h3>
+        <div id="profSkillsContainer"></div>
+
+        <div style="margin:12px 0">
+          <button class="btn-muted" onclick="toggleRawJson()">Toggle Raw JSON Editor</button>
+        </div>
+        <div id="rawJsonWrap" class="field hidden">
+          <label>Raw profile.json</label>
+          <textarea id="profRawJson" style="min-height:220px;font-family:monospace;font-size:0.82rem"></textarea>
+        </div>
+
+        <div class="card-actions" style="margin-top:14px">
+          <button class="btn-primary" onclick="saveProfile(false)">Save Profile</button>
+          <button class="btn-green" onclick="saveProfile(true)">Save &amp; Re-score Queue</button>
+          <button class="btn-muted" onclick="toggleProfileView(false)">Back to Jobs</button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const state = {
+      pin: localStorage.getItem("jh_pin") || "",
+      authRequired: false,
+      status: "open",
+      tier: "all",
+      pitch: "",
+      profile: null,
+      profileSource: "",
+      showProfile: false,
+      rawJsonOpen: false,
+      pollTimer: null,
+      searchTimer: null,
+    };
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+    }
+
+    function authHeaders() {
+      return state.pin ? { "X-App-Pin": state.pin } : {};
+    }
+
+    async function api(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: { ...(opts.headers || {}), ...authHeaders() },
+      });
+      if (res.status === 401) {
+        showLock();
+        throw new Error("Unauthorized");
+      }
+      if (!res.ok) throw new Error(await res.text());
+      return res;
+    }
+
+    function showLock() {
+      document.getElementById("lockScreen").classList.remove("hidden");
+      document.getElementById("appMain").classList.add("hidden");
+      document.getElementById("topActions").classList.add("hidden");
+    }
+
+    function showApp() {
+      document.getElementById("lockScreen").classList.add("hidden");
+      document.getElementById("appMain").classList.remove("hidden");
+      document.getElementById("topActions").classList.remove("hidden");
+      if (state.authRequired) document.getElementById("lockBtn").classList.remove("hidden");
+    }
+
+    function lockApp() {
+      localStorage.removeItem("jh_pin");
+      state.pin = "";
+      showLock();
+    }
+
+    async function submitPin(e) {
+      e.preventDefault();
+      const pin = document.getElementById("pinInput").value.trim();
+      document.getElementById("pinErr").textContent = "";
+      try {
+        const res = await fetch("/api/auth", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin }),
+        });
+        if (!res.ok) {
+          document.getElementById("pinErr").textContent = "Incorrect PIN";
+          return;
+        }
+        state.pin = pin;
+        localStorage.setItem("jh_pin", pin);
+        await bootAuthenticated();
+      } catch {
+        document.getElementById("pinErr").textContent = "Connection error";
+      }
+    }
+
+    async function init() {
+      const health = await (await fetch("/health")).json();
+      state.authRequired = health.auth_required;
+      document.getElementById("storageBadge").textContent = health.storage === "mongodb" ? "MongoDB" : "SQLite";
+      if (state.authRequired && !state.pin) {
+        showLock();
+        return;
+      }
+      try {
+        await bootAuthenticated();
+      } catch {
+        showLock();
+      }
+    }
+
+    async function bootAuthenticated() {
+      await Promise.all([loadStats(), loadProfile(), loadJobs()]);
+      showApp();
+    }
+
+    async function loadProfile() {
+      const data = await (await api("/api/profile")).json();
+      state.pitch = data.pitch || "";
+      state.profile = data.profile || {};
+      state.profileSource = data.source || "default";
+      renderProfileForm();
+    }
+
+    function toggleProfileView(force) {
+      state.showProfile = typeof force === "boolean" ? force : !state.showProfile;
+      document.getElementById("jobsSection").classList.toggle("hidden", state.showProfile);
+      document.getElementById("profileSection").classList.toggle("hidden", !state.showProfile);
+      document.getElementById("profileToggleBtn").textContent = state.showProfile ? "Jobs" : "Profile";
+      if (state.showProfile && state.profile) renderProfileForm();
+    }
+
+    function toggleRawJson() {
+      state.rawJsonOpen = !state.rawJsonOpen;
+      const wrap = document.getElementById("rawJsonWrap");
+      wrap.classList.toggle("hidden", !state.rawJsonOpen);
+      if (state.rawJsonOpen) {
+        document.getElementById("profRawJson").value = JSON.stringify(collectProfileFromForm(), null, 2);
+      }
+    }
+
+    function renderProfileForm() {
+      const p = state.profile || {};
+      const cand = p.candidate || {};
+      const prefs = p.preferences || {};
+      document.getElementById("profileSourceBadge").textContent = state.profileSource || "default";
+      document.getElementById("profName").value = cand.name || "";
+      document.getElementById("profHeadline").value = cand.headline || "";
+      document.getElementById("profEmail").value = cand.email || "";
+      document.getElementById("profPhone").value = cand.phone || "";
+      document.getElementById("profLocation").value = cand.current_location || "";
+      document.getElementById("profCompany").value = cand.current_company || "";
+      document.getElementById("profExp").value = cand.years_of_experience ?? 0;
+      document.getElementById("profEducation").value = cand.education || "";
+      document.getElementById("profSummary").value = cand.summary || "";
+      document.getElementById("profMinScore").value = prefs.min_match_score ?? 30;
+      document.getElementById("profRoles").value = (prefs.target_roles || []).join(", ");
+      document.getElementById("profCompanies").value = (p.target_companies || []).join(", ");
+
+      const tiers = prefs.location_priority || [];
+      document.getElementById("profLocationsContainer").innerHTML = tiers.map((t, idx) => `
+        <div class="subcard">
+          <div class="form-grid">
+            <div class="field"><label>Tier Label</label><input id="locLabel-${idx}" type="text" value="${esc(t.label)}" /></div>
+            <div class="field"><label>Bonus Score</label><input id="locBonus-${idx}" type="number" value="${esc(t.bonus ?? 0)}" /></div>
+          </div>
+          <div class="field" style="margin-bottom:0"><label>Keywords (comma-separated)</label><input id="locKws-${idx}" type="text" value="${esc((t.keywords || []).join(", "))}" /></div>
+        </div>`).join("");
+
+      const skills = p.skills || {};
+      document.getElementById("profSkillsContainer").innerHTML = Object.entries(skills).map(([key, grp], idx) => `
+        <div class="subcard" data-skill-key="${esc(key)}">
+          <div class="form-grid">
+            <div class="field"><label>Skill Group</label><input type="text" value="${esc(key)}" disabled /></div>
+            <div class="field"><label>Weight</label><input id="skillWeight-${idx}" type="number" value="${esc(grp.weight ?? 0)}" /></div>
+          </div>
+          <div class="field" style="margin-bottom:0"><label>Keywords (comma-separated)</label><textarea id="skillKws-${idx}" style="min-height:54px">${esc((grp.keywords || []).join(", "))}</textarea></div>
+        </div>`).join("");
+
+      if (state.rawJsonOpen) {
+        document.getElementById("profRawJson").value = JSON.stringify(p, null, 2);
+      }
+    }
+
+    function splitCsv(val) {
+      return val.split(",").map(s => s.trim()).filter(Boolean);
+    }
+
+    function collectProfileFromForm() {
+      const base = JSON.parse(JSON.stringify(state.profile || {}));
+      base.candidate = {
+        ...(base.candidate || {}),
+        name: document.getElementById("profName").value.trim(),
+        headline: document.getElementById("profHeadline").value.trim(),
+        email: document.getElementById("profEmail").value.trim(),
+        phone: document.getElementById("profPhone").value.trim(),
+        current_location: document.getElementById("profLocation").value.trim(),
+        current_company: document.getElementById("profCompany").value.trim(),
+        years_of_experience: parseFloat(document.getElementById("profExp").value || "0"),
+        education: document.getElementById("profEducation").value.trim(),
+        summary: document.getElementById("profSummary").value.trim(),
+      };
+      const oldTiers = (base.preferences && base.preferences.location_priority) || [];
+      const newTiers = oldTiers.map((_, idx) => ({
+        label: document.getElementById(`locLabel-${idx}`).value.trim(),
+        keywords: splitCsv(document.getElementById(`locKws-${idx}`).value),
+        bonus: parseInt(document.getElementById(`locBonus-${idx}`).value || "0", 10),
+      }));
+      base.preferences = {
+        ...(base.preferences || {}),
+        location_priority: newTiers,
+        target_roles: splitCsv(document.getElementById("profRoles").value),
+        min_match_score: parseInt(document.getElementById("profMinScore").value || "30", 10),
+      };
+      const newSkills = {};
+      document.querySelectorAll("#profSkillsContainer .subcard").forEach((el, idx) => {
+        const key = el.dataset.skillKey;
+        newSkills[key] = {
+          weight: parseInt(document.getElementById(`skillWeight-${idx}`).value || "0", 10),
+          keywords: splitCsv(document.getElementById(`skillKws-${idx}`).value),
+        };
+      });
+      base.skills = newSkills;
+      base.target_companies = splitCsv(document.getElementById("profCompanies").value);
+      return base;
+    }
+
+    async function saveProfile(rescore) {
+      let profileObj;
+      try {
+        profileObj = state.rawJsonOpen
+          ? JSON.parse(document.getElementById("profRawJson").value)
+          : collectProfileFromForm();
+      } catch (err) {
+        toast("Invalid JSON: " + err.message);
+        return;
+      }
+      const res = await api("/api/profile", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profile: profileObj, rescore }),
+      });
+      const data = await res.json();
+      state.profile = data.profile;
+      state.pitch = data.pitch || "";
+      state.profileSource = data.source || state.profileSource;
+      renderProfileForm();
+      if (rescore) await Promise.all([loadStats(), loadJobs()]);
+      toast(rescore ? `Saved & re-scored ${data.rescored} jobs!` : "Profile saved!");
+    }
+
+    function handleProfileUpload(event) {
+      const file = event.target.files && event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = async () => {
+        try {
+          const parsed = JSON.parse(reader.result);
+          state.profile = parsed;
+          if (state.rawJsonOpen) {
+            document.getElementById("profRawJson").value = JSON.stringify(parsed, null, 2);
+          }
+          renderProfileForm();
+          await saveProfile(true);
+        } catch (err) {
+          toast("Failed to load JSON: " + err.message);
+        } finally {
+          event.target.value = "";
+        }
+      };
+      reader.readAsText(file);
+    }
+
+    function downloadProfileJson() {
+      const obj = state.rawJsonOpen ? JSON.parse(document.getElementById("profRawJson").value) : collectProfileFromForm();
+      const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "profile.json";
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    async function loadStats() {
+      const data = await (await api("/api/stats")).json();
+      const s = data.stats;
+      document.getElementById("stOpen").textContent = s.open;
+      document.getElementById("stRemote").textContent = s.remote_open;
+      document.getElementById("stKolkata").textContent = s.kolkata_open;
+      document.getElementById("stApplied").textContent = s.applied;
+
+      const rs = data.run_state || {};
+      const btn = document.getElementById("fetchBtn");
+      const banner = document.getElementById("runBanner");
+      if (rs.running) {
+        btn.disabled = true;
+        btn.textContent = "Fetching...";
+        banner.textContent = `Fetching jobs across portals (started ${rs.started_at || "now"})...`;
+        schedulePoll();
+      } else {
+        btn.disabled = false;
+        btn.textContent = "Fetch Jobs";
+        const last = s.last_run;
+        banner.textContent = last
+          ? `Last run: ${last.ran_at} | Fetched ${last.total_fetched} | New matches ${last.new_matched}`
+          : "No fetch run recorded yet. Tap 'Fetch Jobs' to start.";
+      }
+    }
+
+    function schedulePoll() {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = setTimeout(async () => {
+        const res = await (await api("/api/run-status")).json();
+        if (res.run_state.running) {
+          schedulePoll();
+        } else {
+          await Promise.all([loadStats(), loadJobs()]);
+          toast(`Fetch done: ${res.run_state.new_matches} new matches`);
+        }
+      }, 3000);
+    }
+
+    async function triggerFetch() {
+      const res = await (await api("/api/run", { method: "POST" })).json();
+      toast(res.started ? "Background fetch started..." : "Fetch already running");
+      await loadStats();
+    }
+
+    function setStatus(st) {
+      state.status = st;
+      document.querySelectorAll("#statusChips .chip").forEach(c => c.classList.toggle("active", c.dataset.status === st));
+      loadJobs();
+    }
+
+    function setTier(t) {
+      state.tier = t;
+      document.querySelectorAll("#tierChips .chip[data-tier]").forEach(c => c.classList.toggle("active", c.dataset.tier === t));
+      loadJobs();
+    }
+
+    function quickFilter(kw) {
+      const inp = document.getElementById("searchInput");
+      inp.value = inp.value.toLowerCase() === kw ? "" : kw;
+      loadJobs();
+    }
+
+    function debouncedLoad() {
+      clearTimeout(state.searchTimer);
+      state.searchTimer = setTimeout(loadJobs, 250);
+    }
+
+    function esc(str) {
+      return String(str || "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m]));
+    }
+
+    async function loadJobs() {
+      const q = document.getElementById("searchInput").value.trim();
+      const params = new URLSearchParams({ status: state.status, tier: state.tier, q, limit: "120" });
+      const data = await (await api(`/api/jobs?${params}`)).json();
+      const list = document.getElementById("jobsList");
+
+      if (!data.jobs.length) {
+        list.innerHTML = '<div class="card" style="text-align:center;color:var(--muted)">No matching jobs in this view.</div>';
+        return;
+      }
+
+      list.innerHTML = data.jobs.map(j => {
+        const tierCls = j.location_tier === "Remote" ? "tier-Remote" : (j.location_tier === "Kolkata" ? "tier-Kolkata" : "");
+        const skills = (j.matched_skills || "").split(",").map(s => s.trim()).filter(Boolean).slice(0, 8);
+        const isClosed = j.status === "applied" || j.status === "skipped";
+        return `
+          <article class="card" id="job-${esc(j.uid)}">
+            <div class="card-top">
+              <div>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:4px">
+                  <span class="badge ${tierCls}">${esc(j.location_tier)}</span>
+                  <span class="badge" style="color:var(--muted)">${esc(j.source)}</span>
+                  ${j.status !== "new" ? `<span class="badge" style="color:#c084fc">${esc(j.status)}</span>` : ""}
+                </div>
+                <div class="card-title">${esc(j.title)}</div>
+                <div class="card-meta">${esc(j.company)} · ${esc(j.location)}${j.posted_at ? " · " + esc(j.posted_at) : ""}</div>
+              </div>
+              <div class="score-pill">${esc(j.score)}</div>
+            </div>
+            ${skills.length ? `<div class="skills">${skills.map(s => `<span class="skill-tag">${esc(s)}</span>`).join("")}</div>` : ""}
+            <div class="desc" id="desc-${esc(j.uid)}">${esc(j.description || "No description saved.")}</div>
+            <div class="card-actions">
+              <a class="apply-link" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">Apply ↗</a>
+              <button onclick="toggleDesc('${esc(j.uid)}')">Details</button>
+              ${!isClosed
+                ? `<button class="btn-green" onclick="updateStatus('${esc(j.uid)}','applied')">Applied ✓</button>
+                   <button class="btn-muted" onclick="updateStatus('${esc(j.uid)}','skipped')">Skip ✕</button>`
+                : `<button onclick="updateStatus('${esc(j.uid)}','new')">Reopen ↺</button>`}
+            </div>
+          </article>`;
+      }).join("");
+    }
+
+    function toggleDesc(uid) {
+      document.getElementById(`desc-${uid}`)?.classList.toggle("open");
+    }
+
+    async function updateStatus(uid, status) {
+      await api(`/api/jobs/${encodeURIComponent(uid)}/status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      });
+      toast(`Marked as ${status}`);
+      await Promise.all([loadStats(), loadJobs()]);
+    }
+
+    async function copyPitch() {
+      if (!state.pitch) await loadProfile();
+      await navigator.clipboard.writeText(state.pitch);
+      toast("Pitch copied to clipboard!");
+    }
+
+    async function downloadCsv() {
+      const res = await api("/api/export.csv");
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "jobs_tracker.csv";
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    init();
+  </script>
+</body>
+</html>

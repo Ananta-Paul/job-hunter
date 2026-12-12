@@ -1,0 +1,179 @@
+"""End-to-end tests for dual storage and FastAPI backend endpoints."""
+
+import os
+from pathlib import Path
+import socket
+import tempfile
+import threading
+import time
+import unittest
+
+import requests
+import uvicorn
+
+import server
+from src.models import JobRecord
+from src.storage import JobStore
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+class StorageAndServerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.db_path = Path(cls.tmp.name) / "test_jobs.db"
+        cls.orig_db_path = server.DB_PATH
+        cls.orig_pin = os.environ.get("APP_PIN")
+        cls.orig_mongo = os.environ.get("MONGODB_URI")
+        os.environ["MONGODB_URI"] = ""
+        os.environ["APP_PIN"] = "2468"
+        server.DB_PATH = cls.db_path
+
+        store = JobStore(cls.db_path)
+        try:
+            j1 = JobRecord(
+                source="Accenture Careers",
+                company="Accenture",
+                title="SAP CPI Developer",
+                location="Kolkata",
+                url="https://example.com/job/1",
+                description="SAP Integration Suite and Groovy",
+                score=95,
+                location_tier="Kolkata",
+                matched_skills=["sap cpi", "groovy"],
+            )
+            j2 = JobRecord(
+                source="Remotive",
+                company="RemoteCo",
+                title="Full Stack React Node.js Developer",
+                location="Remote",
+                url="https://example.com/job/2",
+                description="React Next.js Node.js",
+                score=85,
+                location_tier="Remote",
+                matched_skills=["react", "node.js"],
+            )
+            store.upsert_jobs([j1, j2], min_score=30)
+            store.record_run(2, 2, [])
+        finally:
+            store.close()
+
+        port = _free_port()
+        cls.base_url = f"http://127.0.0.1:{port}"
+        config = uvicorn.Config(server.app, host="127.0.0.1", port=port, log_level="warning")
+        cls.httpd = uvicorn.Server(config)
+        cls.thread = threading.Thread(target=cls.httpd.run, daemon=True)
+        cls.thread.start()
+
+        for _ in range(40):
+            try:
+                if requests.get(f"{cls.base_url}/health", timeout=1).status_code == 200:
+                    break
+            except Exception:
+                time.sleep(0.1)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.httpd.should_exit = True
+        cls.thread.join(timeout=5)
+        server.DB_PATH = cls.orig_db_path
+        if cls.orig_pin is None:
+            os.environ.pop("APP_PIN", None)
+        else:
+            os.environ["APP_PIN"] = cls.orig_pin
+        if cls.orig_mongo is not None:
+            os.environ["MONGODB_URI"] = cls.orig_mongo
+        cls.tmp.cleanup()
+
+    def test_health_and_pwa_assets(self) -> None:
+        r = requests.get(f"{self.base_url}/health", timeout=5)
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json(), {"ok": True, "storage": "sqlite", "auth_required": True})
+
+        self.assertEqual(requests.get(f"{self.base_url}/", timeout=5).status_code, 200)
+        self.assertEqual(requests.get(f"{self.base_url}/manifest.webmanifest", timeout=5).status_code, 200)
+        self.assertEqual(requests.get(f"{self.base_url}/icon.svg", timeout=5).status_code, 200)
+
+    def test_auth_guard_and_jobs_workflow(self) -> None:
+        self.assertEqual(requests.get(f"{self.base_url}/api/jobs", timeout=5).status_code, 401)
+        self.assertEqual(
+            requests.post(f"{self.base_url}/api/auth", json={"pin": "wrong"}, timeout=5).status_code,
+            401,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base_url}/api/auth", json={"pin": "2468"}, timeout=5).status_code,
+            200,
+        )
+
+        headers = {"X-App-Pin": "2468"}
+        stats = requests.get(f"{self.base_url}/api/stats", headers=headers, timeout=5).json()["stats"]
+        self.assertEqual(stats["open"], 2)
+        self.assertEqual(stats["remote_open"], 1)
+        self.assertEqual(stats["kolkata_open"], 1)
+
+        kol = requests.get(f"{self.base_url}/api/jobs?tier=Kolkata", headers=headers, timeout=5).json()["jobs"]
+        self.assertEqual(len(kol), 1)
+        uid = kol[0]["uid"]
+
+        upd = requests.post(
+            f"{self.base_url}/api/jobs/{uid}/status",
+            headers=headers,
+            json={"status": "applied", "notes": "Applied via mobile"},
+            timeout=5,
+        )
+        self.assertEqual(upd.status_code, 200)
+
+        open_jobs = requests.get(f"{self.base_url}/api/jobs?status=open", headers=headers, timeout=5).json()["jobs"]
+        self.assertEqual(len(open_jobs), 1)
+        applied_jobs = requests.get(f"{self.base_url}/api/jobs?status=applied", headers=headers, timeout=5).json()["jobs"]
+        self.assertEqual(len(applied_jobs), 1)
+        self.assertEqual(applied_jobs[0]["notes"], "Applied via mobile")
+
+        csv_resp = requests.get(f"{self.base_url}/api/export.csv", headers=headers, timeout=5)
+        self.assertEqual(csv_resp.status_code, 200)
+        self.assertIn("SAP CPI Developer", csv_resp.text)
+
+        prof = requests.get(f"{self.base_url}/api/profile", headers=headers, timeout=5).json()
+        self.assertIn("Ananta Paul", prof["pitch"])
+        self.assertIn("skills", prof["profile"])
+
+        # Edit profile via PUT /api/profile with rescore=True
+        updated_profile = prof["profile"]
+        updated_profile["candidate"]["name"] = "Ananta P."
+        updated_profile["skills"]["primary_sap"]["keywords"].append("event mesh")
+        put_resp = requests.put(
+            f"{self.base_url}/api/profile",
+            headers=headers,
+            json={"profile": updated_profile, "rescore": True},
+            timeout=5,
+        )
+        self.assertEqual(put_resp.status_code, 200)
+        put_data = put_resp.json()
+        self.assertEqual(put_data["source"], "sqlite")
+        self.assertEqual(put_data["rescored"], 2)
+        self.assertIn("Ananta P.", put_data["pitch"])
+
+        # Reload profile from DB to confirm persistence
+        prof2 = requests.get(f"{self.base_url}/api/profile", headers=headers, timeout=5).json()
+        self.assertEqual(prof2["source"], "sqlite")
+        self.assertEqual(prof2["candidate"]["name"], "Ananta P.")
+        self.assertIn("event mesh", prof2["profile"]["skills"]["primary_sap"]["keywords"])
+
+        # Direct rescore endpoint
+        rescore_resp = requests.post(f"{self.base_url}/api/rescore", headers=headers, timeout=5)
+        self.assertEqual(rescore_resp.status_code, 200)
+        self.assertEqual(rescore_resp.json()["rescored"], 2)
+
+    def test_mongo_store_import_and_cli_scripts(self) -> None:
+        from src.storage import MongoJobStore
+
+        self.assertEqual(MongoJobStore.backend_name, "mongodb")
+
+
+if __name__ == "__main__":
+    unittest.main()

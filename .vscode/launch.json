@@ -1,0 +1,33 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Job Hunter: Web Server (Local UI)",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "uvicorn",
+      "args": ["server:app", "--reload", "--host", "127.0.0.1", "--port", "8000"],
+      "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Job Hunter: Run Daily Fetch",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}\\run_daily.py",
+      "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    },
+    {
+      "name": "Job Hunter: Migrate SQLite to MongoDB",
+      "type": "debugpy",
+      "request": "launch",
+      "program": "${workspaceFolder}\\migrate_sqlite_to_mongo.py",
+      "python": "${workspaceFolder}\\.venv\\Scripts\\python.exe",
+      "cwd": "${workspaceFolder}",
+      "console": "integratedTerminal"
+    }
+  ]
+}

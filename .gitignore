@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+data/jobs.db
+data/jobs_tracker.csv
+data/web_discovered.json
+reports/*.md
+config/profile.json
