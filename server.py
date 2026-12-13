@@ -12,6 +12,7 @@ from typing import Any, Literal
 
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -29,6 +30,12 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 LOGGER = logging.getLogger("job_hunter.server")
 
 app = FastAPI(title="Job Hunter API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["GET", "POST", "PUT", "OPTIONS"],
+    allow_headers=["Content-Type", "X-App-Pin", "Authorization"],
+)
 
 _RUN_LOCK = threading.Lock()
 _RUN_STATE: dict[str, Any] = {
@@ -58,6 +65,12 @@ class ProfileUpdateRequest(BaseModel):
     profile: dict[str, Any]
     rescore: bool = False
     use_ai: bool = False
+
+
+class AutoFormSyncRequest(BaseModel):
+    profile: dict[str, Any] = {}
+    learnedFields: list[dict[str, Any]] = []
+    replace: bool = False
 
 
 def _app_pin() -> str:
@@ -182,6 +195,14 @@ def manifest() -> Response:
 @app.get("/icon.svg")
 def icon() -> FileResponse:
     return FileResponse(WEB_DIR / "icon.svg", media_type="image/svg+xml")
+
+
+@app.get("/autoform-ai.user.js")
+def autoform_userscript() -> FileResponse:
+    script_path = WEB_DIR / "autoform-ai.user.js"
+    if not script_path.exists():
+        raise HTTPException(status_code=404, detail="Userscript not built")
+    return FileResponse(script_path, media_type="application/javascript; charset=utf-8")
 
 
 @app.post("/api/auth")
@@ -384,3 +405,70 @@ def export_csv() -> StreamingResponse:
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="jobs_tracker.csv"'},
     )
+
+
+def _merge_autoform_memories(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge desktop and mobile AutoForm profiles & learnedFields, keeping newest entries."""
+    merged_profile = dict(existing.get("profile") or {})
+    for k, v in (incoming.get("profile") or {}).items():
+        if v is not None and str(v).strip() != "":
+            merged_profile[k] = v
+
+    def _entry_key(item: dict[str, Any]) -> str:
+        norm = str(item.get("normalizedLabel") or "").strip()
+        sec = str(item.get("section") or "").strip()
+        aid = str(item.get("automationId") or "").strip()
+        dom = str(item.get("domain") or "").strip()
+        if norm or aid:
+            return f"{norm}|{aid}|{sec}|{dom}"
+        return str(item.get("id") or "")
+
+    by_key: dict[str, dict[str, Any]] = {}
+    for src_list in (existing.get("learnedFields") or [], incoming.get("learnedFields") or []):
+        if not isinstance(src_list, list):
+            continue
+        for item in src_list:
+            if not isinstance(item, dict) or not item.get("label"):
+                continue
+            key = _entry_key(item)
+            if not key:
+                continue
+            prev = by_key.get(key)
+            if prev is None or int(item.get("updatedAt") or 0) >= int(prev.get("updatedAt") or 0):
+                by_key[key] = item
+
+    merged_fields = sorted(
+        by_key.values(),
+        key=lambda x: int(x.get("updatedAt") or x.get("createdAt") or 0),
+        reverse=True,
+    )
+    return {"profile": merged_profile, "learnedFields": merged_fields}
+
+
+@app.get("/api/autoform-memory", dependencies=[Depends(require_auth)])
+def get_autoform_memory() -> dict[str, Any]:
+    store = create_job_store(DB_PATH)
+    try:
+        data = store.get_autoform_memory()
+    finally:
+        store.close()
+    return {"ok": True, **data}
+
+
+@app.post("/api/autoform-memory/sync", dependencies=[Depends(require_auth)])
+def sync_autoform_memory(body: AutoFormSyncRequest) -> dict[str, Any]:
+    store = create_job_store(DB_PATH)
+    try:
+        if body.replace:
+            saved = store.save_autoform_memory(
+                {"profile": body.profile, "learnedFields": body.learnedFields}
+            )
+        else:
+            existing = store.get_autoform_memory()
+            merged = _merge_autoform_memories(
+                existing, {"profile": body.profile, "learnedFields": body.learnedFields}
+            )
+            saved = store.save_autoform_memory(merged)
+    finally:
+        store.close()
+    return {"ok": True, **saved}

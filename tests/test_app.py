@@ -378,6 +378,63 @@ class StorageAndServerTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_autoform_cloud_sync_and_userscript_route(self) -> None:
+        headers = {"X-App-Pin": "2468"}
+        self.assertEqual(requests.get(f"{self.base_url}/api/autoform-memory", timeout=5).status_code, 401)
+
+        us_resp = requests.get(f"{self.base_url}/autoform-ai.user.js", timeout=5)
+        self.assertEqual(us_resp.status_code, 200)
+        self.assertIn("==UserScript==", us_resp.text)
+
+        desktop_payload = {
+            "profile": {"firstName": "Ananta", "email": "ananta@example.com"},
+            "learnedFields": [
+                {
+                    "id": "lf_1",
+                    "label": "First Name",
+                    "normalizedLabel": "first name",
+                    "automationId": "legalNameSection_firstName",
+                    "domain": "pwc.wd3.myworkdayjobs.com",
+                    "value": "Ananta",
+                    "updatedAt": 1000,
+                }
+            ],
+        }
+        r1 = requests.post(
+            f"{self.base_url}/api/autoform-memory/sync",
+            headers=headers,
+            json=desktop_payload,
+            timeout=5,
+        )
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(len(r1.json()["learnedFields"]), 1)
+
+        mobile_payload = {
+            "profile": {"phone": "+91 8967545085"},
+            "learnedFields": [
+                {
+                    "id": "lf_2",
+                    "label": "Require Sponsorship",
+                    "normalizedLabel": "require sponsorship",
+                    "automationId": "",
+                    "domain": "pwc.wd3.myworkdayjobs.com",
+                    "value": "No",
+                    "updatedAt": 2000,
+                }
+            ],
+        }
+        r2 = requests.post(
+            f"{self.base_url}/api/autoform-memory/sync",
+            headers=headers,
+            json=mobile_payload,
+            timeout=5,
+        )
+        self.assertEqual(r2.status_code, 200)
+        merged = r2.json()
+        self.assertEqual(merged["profile"]["firstName"], "Ananta")
+        self.assertEqual(merged["profile"]["phone"], "+91 8967545085")
+        self.assertEqual(len(merged["learnedFields"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

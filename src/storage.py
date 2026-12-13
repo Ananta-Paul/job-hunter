@@ -375,6 +375,39 @@ class JobStore:
         )
         self.conn.commit()
 
+    def get_autoform_memory(self) -> dict[str, Any]:
+        """Return AutoForm profile & learnedFields stored in SQLite settings."""
+        row = self.conn.execute(
+            "SELECT value, updated_at FROM settings WHERE key = 'autoform_memory'"
+        ).fetchone()
+        if not row:
+            return {"profile": {}, "learnedFields": [], "updated_at": ""}
+        data = json.loads(row["value"])
+        if not isinstance(data, dict):
+            return {"profile": {}, "learnedFields": [], "updated_at": row["updated_at"]}
+        data.setdefault("profile", {})
+        data.setdefault("learnedFields", [])
+        data["updated_at"] = row["updated_at"]
+        return data
+
+    def save_autoform_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist AutoForm memory JSON into SQLite settings."""
+        now = _utc_now()
+        clean = {
+            "profile": payload.get("profile") if isinstance(payload.get("profile"), dict) else {},
+            "learnedFields": payload.get("learnedFields") if isinstance(payload.get("learnedFields"), list) else [],
+        }
+        self.conn.execute(
+            """
+            INSERT INTO settings (key, value, updated_at)
+            VALUES ('autoform_memory', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (json.dumps(clean, ensure_ascii=False), now),
+        )
+        self.conn.commit()
+        return {**clean, "updated_at": now}
+
     def rescore_jobs(self, profile: dict[str, Any], scorer: Any, ai_evaluator: Any = None) -> int:
         """Recompute keyword scores (and optionally AI evaluation on open jobs)."""
         rows = self.conn.execute("SELECT * FROM jobs").fetchall()
@@ -729,6 +762,32 @@ class MongoJobStore:
             {"$set": {"value": profile, "updated_at": _utc_now()}},
             upsert=True,
         )
+
+    def get_autoform_memory(self) -> dict[str, Any]:
+        """Return AutoForm profile & learnedFields stored in MongoDB settings."""
+        doc = self.settings_col.find_one({"_id": "autoform_memory"}, {"_id": 0, "value": 1, "updated_at": 1})
+        if not doc or not isinstance(doc.get("value"), dict):
+            return {"profile": {}, "learnedFields": [], "updated_at": ""}
+        val = doc["value"]
+        return {
+            "profile": val.get("profile") if isinstance(val.get("profile"), dict) else {},
+            "learnedFields": val.get("learnedFields") if isinstance(val.get("learnedFields"), list) else [],
+            "updated_at": doc.get("updated_at", ""),
+        }
+
+    def save_autoform_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Persist AutoForm memory JSON into MongoDB settings."""
+        now = _utc_now()
+        clean = {
+            "profile": payload.get("profile") if isinstance(payload.get("profile"), dict) else {},
+            "learnedFields": payload.get("learnedFields") if isinstance(payload.get("learnedFields"), list) else [],
+        }
+        self.settings_col.update_one(
+            {"_id": "autoform_memory"},
+            {"$set": {"value": clean, "updated_at": now}},
+            upsert=True,
+        )
+        return {**clean, "updated_at": now}
 
     def rescore_jobs(self, profile: dict[str, Any], scorer: Any, ai_evaluator: Any = None) -> int:
         """Recompute keyword scores (and optionally AI evaluation on open jobs)."""
