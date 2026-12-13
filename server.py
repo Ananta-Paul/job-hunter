@@ -39,6 +39,7 @@ _RUN_STATE: dict[str, Any] = {
     "new_matches": 0,
     "refreshed": 0,
     "ai_evaluated": 0,
+    "ai_rejected": 0,
     "errors": [],
     "error_message": None,
 }
@@ -145,6 +146,7 @@ def _execute_fetch_job() -> None:
                     "new_matches": len(result["new_jobs"]),
                     "refreshed": result["refreshed"],
                     "ai_evaluated": result["ai_evaluated"],
+                    "ai_rejected": result["ai_rejected"],
                     "errors": result["errors"],
                     "error_message": None,
                 }
@@ -223,7 +225,7 @@ def update_profile(body: ProfileUpdateRequest) -> dict[str, Any]:
     store = create_job_store(DB_PATH)
     try:
         store.save_profile(profile)
-        ai_fn = make_ai_rescore_fn() if (body.rescore and body.use_ai and ai_is_configured()) else None
+        ai_fn = make_ai_rescore_fn(max_jobs=120) if (body.rescore and body.use_ai and ai_is_configured()) else None
         rescored = store.rescore_jobs(profile, score_job, ai_evaluator=ai_fn) if body.rescore else 0
         source = store.backend_name
     finally:
@@ -244,7 +246,7 @@ def rescore_all_jobs(use_ai: bool = Query(default=False)) -> dict[str, Any]:
     store = create_job_store(DB_PATH)
     try:
         profile, _ = load_profile(BASE_DIR, store)
-        ai_fn = make_ai_rescore_fn() if (use_ai and ai_is_configured()) else None
+        ai_fn = make_ai_rescore_fn(max_jobs=120) if (use_ai and ai_is_configured()) else None
         rescored = store.rescore_jobs(profile, score_job, ai_evaluator=ai_fn)
     finally:
         store.close()
@@ -305,11 +307,20 @@ def get_jobs(
     status: str = Query(default="open"),
     tier: str = Query(default="all"),
     q: str = Query(default=""),
+    date_range: str = Query(default="all"),
+    tz_offset: int = Query(default=0),
     limit: int = Query(default=100, ge=1, le=300),
 ) -> dict[str, Any]:
     store = create_job_store(DB_PATH)
     try:
-        jobs = store.list_jobs(status=status, tier=tier, query=q, limit=limit)
+        jobs = store.list_jobs(
+            status=status,
+            tier=tier,
+            query=q,
+            date_range=date_range,
+            tz_offset=tz_offset,
+            limit=limit,
+        )
     finally:
         store.close()
     return {"jobs": jobs, "count": len(jobs)}

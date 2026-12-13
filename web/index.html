@@ -284,6 +284,13 @@
           <button class="chip" onclick="quickFilter('sap cpi')">SAP CPI</button>
           <button class="chip" onclick="quickFilter('react')">React / Full-Stack</button>
         </div>
+        <div class="chips" id="dateChips">
+          <button class="chip active" data-date="all" onclick="setDateRange('all')">All Dates</button>
+          <button class="chip" data-date="today" onclick="setDateRange('today')">Today</button>
+          <button class="chip" data-date="week" onclick="setDateRange('week')">This Week</button>
+          <button class="chip" data-date="month" onclick="setDateRange('month')">This Month</button>
+          <button class="chip" data-date="year" onclick="setDateRange('year')">This Year</button>
+        </div>
       </div>
 
       <div id="jobsList"></div>
@@ -313,7 +320,8 @@
           <div class="field"><label>Years of Experience</label><input id="profExp" type="number" step="0.5" min="0" /></div>
           <div class="field"><label>Min Match Score</label><input id="profMinScore" type="number" min="0" /></div>
           <div class="field"><label>AI Min Keyword Score</label><input id="profAiMinScore" type="number" min="0" /></div>
-          <div class="field"><label>Max AI Jobs / Run</label><input id="profAiMaxJobs" type="number" min="1" max="100" /></div>
+          <div class="field"><label>AI Min Accept Score (DB)</label><input id="profAiMinAccept" type="number" min="0" max="100" /></div>
+          <div class="field"><label>Max AI Jobs / Run</label><input id="profAiMaxJobs" type="number" min="1" max="300" /></div>
         </div>
         <div class="field"><label>Education</label><input id="profEducation" type="text" /></div>
         <div class="field"><label>Summary (also used in Copy Pitch)</label><textarea id="profSummary"></textarea></div>
@@ -352,6 +360,7 @@
       authRequired: false,
       status: "open",
       tier: "all",
+      dateRange: "all",
       pitch: "",
       profile: null,
       profileSource: "",
@@ -488,6 +497,7 @@
       document.getElementById("profSummary").value = cand.summary || "";
       document.getElementById("profMinScore").value = prefs.min_match_score ?? 30;
       document.getElementById("profAiMinScore").value = prefs.ai_min_score ?? prefs.min_match_score ?? 30;
+      document.getElementById("profAiMinAccept").value = prefs.ai_min_accept_score ?? 50;
       document.getElementById("profAiMaxJobs").value = prefs.ai_max_jobs_per_run ?? 30;
       document.getElementById("profRoles").value = (prefs.target_roles || []).join(", ");
       document.getElementById("profCompanies").value = (p.target_companies || []).join(", ");
@@ -545,9 +555,10 @@
         ...(base.preferences || {}),
         location_priority: newTiers,
         target_roles: splitCsv(document.getElementById("profRoles").value),
-        min_match_score: parseInt(document.getElementById("profMinScore").value || "30", 10),
-        ai_min_score: parseInt(document.getElementById("profAiMinScore").value || "30", 10),
-        ai_max_jobs_per_run: parseInt(document.getElementById("profAiMaxJobs").value || "30", 10),
+        min_match_score: parseInt(document.getElementById("profMinScore").value || "50", 10),
+        ai_min_score: parseInt(document.getElementById("profAiMinScore").value || "50", 10),
+        ai_min_accept_score: parseInt(document.getElementById("profAiMinAccept").value || "60", 10),
+        ai_max_jobs_per_run: parseInt(document.getElementById("profAiMaxJobs").value || "120", 10),
       };
       const newSkills = {};
       document.querySelectorAll("#profSkillsContainer .subcard").forEach((el, idx) => {
@@ -680,6 +691,20 @@
       loadJobs();
     }
 
+    function setDateRange(range) {
+      state.dateRange = range;
+      document.querySelectorAll("#dateChips .chip[data-date]").forEach(c => c.classList.toggle("active", c.dataset.date === range));
+      loadJobs();
+    }
+
+    function formatSearchedDate(utcStr) {
+      if (!utcStr) return "";
+      const iso = String(utcStr).replace(" UTC", "Z").replace(" ", "T");
+      const dt = new Date(iso);
+      if (Number.isNaN(dt.getTime())) return utcStr;
+      return dt.toLocaleString(undefined, { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+    }
+
     function quickFilter(kw) {
       const inp = document.getElementById("searchInput");
       inp.value = inp.value.toLowerCase() === kw ? "" : kw;
@@ -697,7 +722,15 @@
 
     async function loadJobs() {
       const q = document.getElementById("searchInput").value.trim();
-      const params = new URLSearchParams({ status: state.status, tier: state.tier, q, limit: "120" });
+      const tzOffset = String(-new Date().getTimezoneOffset());
+      const params = new URLSearchParams({
+        status: state.status,
+        tier: state.tier,
+        q,
+        date_range: state.dateRange,
+        tz_offset: tzOffset,
+        limit: "120",
+      });
       const data = await (await api(`/api/jobs?${params}`)).json();
       const list = document.getElementById("jobsList");
       state.jobsById = {};
@@ -724,7 +757,7 @@
                   ${j.status !== "new" ? `<span class="badge" style="color:#c084fc">${esc(j.status)}</span>` : ""}
                 </div>
                 <div class="card-title">${esc(j.title)}</div>
-                <div class="card-meta">${esc(j.company)} · ${esc(j.location)}${j.posted_at ? " · " + esc(j.posted_at) : ""}</div>
+                <div class="card-meta">${esc(j.company)} · ${esc(j.location)}${j.posted_at ? " · Posted " + esc(j.posted_at) : ""}${j.first_seen_at ? " · Searched " + esc(formatSearchedDate(j.first_seen_at)) : ""}</div>
               </div>
               <div class="score-pill">${esc(scoreLabel)}</div>
             </div>

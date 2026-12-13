@@ -190,6 +190,7 @@ class StorageAndServerTests(unittest.TestCase):
                         "target_roles": ["SAP CPI Developer"],
                         "min_match_score": 30,
                         "ai_min_score": 30,
+                        "ai_min_accept_score": 50,
                         "ai_max_jobs_per_run": 10,
                     },
                     "skills": {"primary": {"weight": 15, "keywords": ["sap cpi", "groovy"]}},
@@ -204,6 +205,11 @@ class StorageAndServerTests(unittest.TestCase):
                     source="IBM", company="IBM", title="SAP CPI Integration Engineer",
                     location="Remote", url="https://example.com/2",
                     description="SAP CPI and Groovy iFlows",
+                )
+                rejected_job = JobRecord(
+                    source="IBM", company="IBM", title="Senior SAP CPI Lead Architect",
+                    location="Remote", url="https://example.com/4",
+                    description="SAP CPI 12+ years",
                 )
                 low_job = JobRecord(
                     source="Other", company="Other", title="Office Admin",
@@ -222,24 +228,62 @@ class StorageAndServerTests(unittest.TestCase):
                     "candidates": [{
                         "content": {
                             "parts": [{
-                                "text": _json.dumps([{
-                                    "uid": new_job.uid,
-                                    "ai_score": 94,
-                                    "ai_reason": "Strong SAP CPI + Groovy match.",
-                                    "ai_pitch": "Hi IBM team, I have 2.5 yrs in SAP CPI.",
-                                }])
+                                "text": _json.dumps([
+                                    {
+                                        "uid": new_job.uid,
+                                        "ai_score": 94,
+                                        "ai_reason": "Strong SAP CPI + Groovy match.",
+                                        "ai_pitch": "Hi IBM team, I have 2.5 yrs in SAP CPI.",
+                                    },
+                                    {
+                                        "uid": rejected_job.uid,
+                                        "ai_score": 35,
+                                        "ai_reason": "Too senior (12+ yrs).",
+                                        "ai_pitch": "",
+                                    },
+                                ])
                             }]
                         }
                     }]
                 }
 
+                def _fresh_batch():
+                    return [
+                        JobRecord(
+                            source="IBM", company="IBM", title="SAP CPI Developer",
+                            location="Remote", url="https://example.com/1",
+                            description="SAP CPI and Groovy",
+                        ),
+                        JobRecord(
+                            source="IBM", company="IBM", title="SAP CPI Integration Engineer",
+                            location="Remote", url="https://example.com/2",
+                            description="SAP CPI and Groovy iFlows",
+                        ),
+                        JobRecord(
+                            source="IBM", company="IBM", title="Senior SAP CPI Lead Architect",
+                            location="Remote", url="https://example.com/4",
+                            description="SAP CPI 12+ years",
+                        ),
+                        JobRecord(
+                            source="Other", company="Other", title="Office Admin",
+                            location="On-site", url="https://example.com/3",
+                            description="Scheduling",
+                        ),
+                    ]
+
                 with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
-                     patch("src.pipeline.fetch_all", return_value=([existing_job, new_job, low_job], [])), \
+                     patch("src.pipeline.fetch_all", side_effect=[(_fresh_batch(), []), (_fresh_batch(), [])]), \
                      patch("src.ai_matcher.requests.post", return_value=fake_resp) as mock_post:
                     res = run_job_pipeline(store, profile, {})
 
-                self.assertEqual(res["ai_candidates"], 1)
-                self.assertEqual(res["ai_evaluated"], 1)
+                    # Second run with same jobs: rejected_job must be ignored via seen_uids and NOT sent to AI again
+                    res2 = run_job_pipeline(store, profile, {})
+
+                self.assertEqual(res["ai_candidates"], 2)
+                self.assertEqual(res["ai_evaluated"], 2)
+                self.assertEqual(res["ai_rejected"], 1)
+                self.assertEqual(res2["ai_candidates"], 0)
+                self.assertEqual(len(res2["new_jobs"]), 0)
                 self.assertEqual(mock_post.call_count, 1)
 
                 open_jobs = store.get_open_jobs(limit=10)
@@ -248,6 +292,8 @@ class StorageAndServerTests(unittest.TestCase):
                 self.assertEqual(by_uid[new_job.uid]["score"], 94)
                 self.assertEqual(by_uid[new_job.uid]["ai_evaluated"], 1)
                 self.assertEqual(by_uid[existing_job.uid]["ai_evaluated"], 0)
+                self.assertNotIn(rejected_job.uid, by_uid)
+                self.assertIn(rejected_job.uid, store.get_existing_uids([rejected_job.uid]))
             finally:
                 store.close()
 
@@ -255,6 +301,82 @@ class StorageAndServerTests(unittest.TestCase):
         from src.storage import MongoJobStore
 
         self.assertEqual(MongoJobStore.backend_name, "mongodb")
+
+    def test_signal_extraction_and_rescore_cleanup(self) -> None:
+        from src.ai_matcher import _extract_relevant_description
+        from src.matcher import score_job
+
+        boilerplate = "Welcome to Global Consulting Corp. " * 35
+        full_desc = (
+            boilerplate
+            + "Requirements: Minimum 2+ years of hands-on SAP CPI, Groovy, and OData integration experience. "
+            + "Must have REST API and iFlows skills."
+        )
+        profile = {
+            "preferences": {
+                "min_match_score": 50,
+                "ai_min_accept_score": 60,
+                "location_priority": [{"label": "Remote", "keywords": ["remote"], "bonus": 30}],
+                "target_roles": ["SAP CPI Developer"],
+            },
+            "skills": {
+                "primary": {"weight": 12, "keywords": ["sap cpi", "groovy", "odata"]},
+                "title_negative": {"weight": -22, "keywords": ["sap mm"]},
+            },
+            "target_companies": ["IBM"],
+        }
+        snippet = _extract_relevant_description(full_desc, profile, max_chars=500)
+        self.assertLessEqual(len(snippet), 500)
+        self.assertIn("SAP CPI", snippet)
+        self.assertIn("2+ years", snippet)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = JobStore(Path(tmpdir) / "cleanup.db")
+            try:
+                bad_job = JobRecord(
+                    source="PwC", company="PwC", title="Senior Associate SAP MM",
+                    location="Kolkata", url="https://example.com/sap-mm",
+                    description="SAP MM configuration", score=53,
+                )
+                good_job = JobRecord(
+                    source="IBM", company="IBM", title="SAP CPI Developer",
+                    location="Remote", url="https://example.com/sap-cpi",
+                    description="SAP CPI Groovy OData", score=80,
+                )
+                store.upsert_jobs([bad_job, good_job], min_score=30)
+                store.rescore_jobs(profile, score_job)
+                open_uids = {j["uid"] for j in store.get_open_jobs(limit=10)}
+                self.assertNotIn(bad_job.uid, open_uids)
+                self.assertIn(good_job.uid, open_uids)
+            finally:
+                store.close()
+
+    def test_date_range_filter(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = JobStore(Path(tmpdir) / "dates.db")
+            try:
+                now = datetime.now(timezone.utc)
+                today_job = JobRecord(
+                    source="IBM", company="IBM", title="SAP CPI Today",
+                    location="Remote", url="https://example.com/today", score=90,
+                )
+                old_job = JobRecord(
+                    source="IBM", company="IBM", title="SAP CPI Last Year",
+                    location="Remote", url="https://example.com/old", score=80,
+                )
+                store.upsert_jobs([today_job, old_job], min_score=30)
+                last_year_ts = (now - timedelta(days=400)).strftime("%Y-%m-%d %H:%M:%S UTC")
+                store.conn.execute("UPDATE jobs SET first_seen_at = ? WHERE uid = ?", (last_year_ts, old_job.uid))
+                store.conn.commit()
+
+                self.assertEqual(len(store.list_jobs(date_range="all")), 2)
+                for rng in ("today", "week", "month", "year"):
+                    res = store.list_jobs(date_range=rng, tz_offset=330)
+                    self.assertEqual([j["uid"] for j in res], [today_job.uid], f"Failed for range={rng}")
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

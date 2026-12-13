@@ -17,7 +17,8 @@ def run_job_pipeline(
     prefs = profile.get("preferences", {})
     min_score = int(prefs.get("min_match_score", 30))
     ai_min_score = int(prefs.get("ai_min_score", min_score))
-    ai_max_jobs = int(prefs.get("ai_max_jobs_per_run", 30))
+    ai_min_accept_score = int(prefs.get("ai_min_accept_score", 50))
+    ai_max_jobs = int(prefs.get("ai_max_jobs_per_run", 120))
 
     # 1. Fetch all jobs from configured APIs/portals
     raw_jobs, errors = fetch_all(sources)
@@ -26,7 +27,7 @@ def run_job_pipeline(
     scored_jobs = [score_job(job, profile) for job in raw_jobs]
     qualifying = [j for j in scored_jobs if j.keyword_score >= min_score]
 
-    # 3. Check uniqueness in MongoDB / SQLite before spending AI quota
+    # 3. Check uniqueness in MongoDB / SQLite (jobs + seen_uids) before spending AI quota
     existing_uids = store.get_existing_uids([j.uid for j in qualifying])
     brand_new_for_ai = [
         j for j in qualifying
@@ -43,7 +44,14 @@ def run_job_pipeline(
         )
         errors.extend(ai_errors)
 
-    new_jobs, refreshed = store.upsert_jobs(qualifying, min_score=min_score)
+    ai_rejected = sum(
+        1 for j in brand_new_for_ai
+        if j.ai_evaluated and j.ai_score is not None and j.ai_score < ai_min_accept_score
+    )
+
+    new_jobs, refreshed = store.upsert_jobs(
+        qualifying, min_score=min_score, ai_min_accept_score=ai_min_accept_score
+    )
     store.record_run(len(raw_jobs), len(new_jobs), errors)
 
     return {
@@ -52,11 +60,12 @@ def run_job_pipeline(
         "refreshed": refreshed,
         "ai_candidates": len(brand_new_for_ai),
         "ai_evaluated": ai_evaluated,
+        "ai_rejected": ai_rejected,
         "errors": errors,
     }
 
 
-def make_ai_rescore_fn(max_jobs: int = 25):
+def make_ai_rescore_fn(max_jobs: int = 120):
     """Build an evaluator callback for re-scoring open jobs via Gemini AI."""
 
     def _eval(jobs: list[JobRecord], profile: dict[str, Any]) -> None:

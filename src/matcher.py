@@ -60,7 +60,8 @@ def score_job(job: JobRecord, profile: dict[str, Any]) -> JobRecord:
             break
 
     job.keyword_score = max(0, total)
-    job.score = job.keyword_score
+    if not job.ai_evaluated or job.ai_score is None:
+        job.score = job.keyword_score
     job.location_tier = location_tier
     job.matched_skills = sorted(set(matched))
     return job
