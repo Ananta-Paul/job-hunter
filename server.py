@@ -15,8 +15,9 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
-from src.fetchers import fetch_all
+from src.ai_matcher import ai_is_configured
 from src.matcher import score_job
+from src.pipeline import make_ai_rescore_fn, run_job_pipeline
 from src.storage import CSV_HEADERS, create_job_store, load_profile
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -37,6 +38,7 @@ _RUN_STATE: dict[str, Any] = {
     "fetched": 0,
     "new_matches": 0,
     "refreshed": 0,
+    "ai_evaluated": 0,
     "errors": [],
     "error_message": None,
 }
@@ -54,6 +56,7 @@ class AuthRequest(BaseModel):
 class ProfileUpdateRequest(BaseModel):
     profile: dict[str, Any]
     rescore: bool = False
+    use_ai: bool = False
 
 
 def _app_pin() -> str:
@@ -126,15 +129,10 @@ def _execute_fetch_job() -> None:
 
     try:
         sources = _load_json(BASE_DIR / "config" / "sources.json")
-        raw_jobs, errors = fetch_all(sources)
-
         store = create_job_store(DB_PATH)
         try:
             profile, _ = load_profile(BASE_DIR, store)
-            min_score = int(profile.get("preferences", {}).get("min_match_score", 30))
-            scored_jobs = [score_job(job, profile) for job in raw_jobs]
-            new_jobs, refreshed = store.upsert_jobs(scored_jobs, min_score=min_score)
-            store.record_run(len(raw_jobs), len(new_jobs), errors)
+            result = run_job_pipeline(store, profile, sources)
         finally:
             store.close()
 
@@ -143,10 +141,11 @@ def _execute_fetch_job() -> None:
                 {
                     "running": False,
                     "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-                    "fetched": len(raw_jobs),
-                    "new_matches": len(new_jobs),
-                    "refreshed": refreshed,
-                    "errors": errors,
+                    "fetched": len(result["raw_jobs"]),
+                    "new_matches": len(result["new_jobs"]),
+                    "refreshed": result["refreshed"],
+                    "ai_evaluated": result["ai_evaluated"],
+                    "errors": result["errors"],
                     "error_message": None,
                 }
             )
@@ -224,7 +223,8 @@ def update_profile(body: ProfileUpdateRequest) -> dict[str, Any]:
     store = create_job_store(DB_PATH)
     try:
         store.save_profile(profile)
-        rescored = store.rescore_jobs(profile, score_job) if body.rescore else 0
+        ai_fn = make_ai_rescore_fn() if (body.rescore and body.use_ai and ai_is_configured()) else None
+        rescored = store.rescore_jobs(profile, score_job, ai_evaluator=ai_fn) if body.rescore else 0
         source = store.backend_name
     finally:
         store.close()
@@ -235,18 +235,20 @@ def update_profile(body: ProfileUpdateRequest) -> dict[str, Any]:
         "pitch": _build_pitch(profile),
         "source": source,
         "rescored": rescored,
+        "ai_enabled": ai_is_configured(),
     }
 
 
 @app.post("/api/rescore", dependencies=[Depends(require_auth)])
-def rescore_all_jobs() -> dict[str, Any]:
+def rescore_all_jobs(use_ai: bool = Query(default=False)) -> dict[str, Any]:
     store = create_job_store(DB_PATH)
     try:
         profile, _ = load_profile(BASE_DIR, store)
-        rescored = store.rescore_jobs(profile, score_job)
+        ai_fn = make_ai_rescore_fn() if (use_ai and ai_is_configured()) else None
+        rescored = store.rescore_jobs(profile, score_job, ai_evaluator=ai_fn)
     finally:
         store.close()
-    return {"ok": True, "rescored": rescored}
+    return {"ok": True, "rescored": rescored, "used_ai": bool(ai_fn)}
 
 
 @app.get("/api/stats", dependencies=[Depends(require_auth)])
@@ -263,8 +265,39 @@ def get_stats() -> dict[str, Any]:
         "stats": stats,
         "storage": backend,
         "auth_required": bool(_app_pin()),
+        "ai_enabled": ai_is_configured(),
         "run_state": run_state,
     }
+
+
+@app.get("/api/digest", dependencies=[Depends(require_auth)])
+def get_digest(limit: int = Query(default=15, ge=1, le=50)) -> dict[str, Any]:
+    """Return a compact AI-ready job digest to share or paste into Gemini on mobile."""
+    store = create_job_store(DB_PATH)
+    try:
+        profile, _ = load_profile(BASE_DIR, store)
+        jobs = store.list_jobs(status="open", limit=limit)
+    finally:
+        store.close()
+
+    cand = profile.get("candidate", {})
+    lines = [
+        f"Candidate: {cand.get('name', 'Ananta Paul')} | {cand.get('headline', '')} | {cand.get('years_of_experience', 2.5)} yrs exp",
+        f"Current: {cand.get('current_company', '')} ({cand.get('current_location', '')})",
+        "Help me prioritize these top matched jobs, highlight any gaps, and draft custom applications:",
+        "",
+    ]
+    for idx, job in enumerate(jobs, start=1):
+        ai_tag = f"AI {job['ai_score']}" if job.get("ai_evaluated") and job.get("ai_score") is not None else f"KW {job.get('score', 0)}"
+        lines.append(
+            f"{idx}. [{ai_tag}] {job.get('title')} at {job.get('company')} ({job.get('location')} | {job.get('location_tier')})"
+        )
+        if job.get("matched_skills"):
+            lines.append(f"   Skills: {job['matched_skills']}")
+        if job.get("ai_reason"):
+            lines.append(f"   AI Fit: {job['ai_reason']}")
+        lines.append(f"   Apply: {job.get('url')}")
+    return {"digest": "\n".join(lines), "count": len(jobs), "jobs": jobs}
 
 
 @app.get("/api/jobs", dependencies=[Depends(require_auth)])

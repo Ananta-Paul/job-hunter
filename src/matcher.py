@@ -59,7 +59,8 @@ def score_job(job: JobRecord, profile: dict[str, Any]) -> JobRecord:
             total += 10
             break
 
-    job.score = max(0, total)
+    job.keyword_score = max(0, total)
+    job.score = job.keyword_score
     job.location_tier = location_tier
     job.matched_skills = sorted(set(matched))
     return job

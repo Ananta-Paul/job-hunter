@@ -4,8 +4,7 @@ import json
 import logging
 from pathlib import Path
 
-from src.fetchers import fetch_all
-from src.matcher import score_job
+from src.pipeline import run_job_pipeline
 from src.reporter import write_daily_report
 from src.storage import create_job_store, load_profile
 
@@ -20,19 +19,19 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
     sources = load_json(BASE_DIR / "config" / "sources.json")
-    raw_jobs, errors = fetch_all(sources)
-
     store = create_job_store(BASE_DIR / "data" / "jobs.db")
     try:
         profile, _ = load_profile(BASE_DIR, store)
-        min_score = int(profile.get("preferences", {}).get("min_match_score", 20))
-        scored_jobs = [score_job(job, profile) for job in raw_jobs]
-        new_jobs, updated_count = store.upsert_jobs(scored_jobs, min_score=min_score)
-        store.record_run(len(raw_jobs), len(new_jobs), errors)
+        result = run_job_pipeline(store, profile, sources)
         open_jobs = store.get_open_jobs(limit=50)
         store.export_csv(BASE_DIR / "data" / "jobs_tracker.csv")
     finally:
         store.close()
+
+    raw_jobs = result["raw_jobs"]
+    new_jobs = result["new_jobs"]
+    updated_count = result["refreshed"]
+    errors = result["errors"]
 
     report_path = write_daily_report(
         reports_dir=BASE_DIR / "reports",
@@ -46,7 +45,7 @@ def main() -> None:
     print(
         f"Daily fetch complete: fetched={len(raw_jobs)}, "
         f"new_matches={len(new_jobs)}, refreshed={updated_count}, "
-        f"open_queue={len(open_jobs)}, errors={len(errors)}"
+        f"ai_evaluated={result['ai_evaluated']}, open_queue={len(open_jobs)}, errors={len(errors)}"
     )
     print(f"Report: {report_path}")
     print(f"Tracker CSV: {BASE_DIR / 'data' / 'jobs_tracker.csv'}")

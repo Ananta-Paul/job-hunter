@@ -233,9 +233,11 @@
       <div class="brand">
         <h1>Job Hunter</h1>
         <span id="storageBadge" class="badge">...</span>
+        <span id="aiBadge" class="badge">AI ...</span>
       </div>
       <div id="topActions" class="top-actions hidden">
         <button id="profileToggleBtn" onclick="toggleProfileView()">Profile</button>
+        <button id="geminiShareBtn" onclick="shareForGemini()">Phone Gemini</button>
         <button id="pitchBtn" onclick="copyPitch()">Copy Pitch</button>
         <button id="fetchBtn" class="btn-primary" onclick="triggerFetch()">Fetch Jobs</button>
         <button onclick="downloadCsv()">CSV</button>
@@ -310,6 +312,8 @@
           <div class="field"><label>Current Company</label><input id="profCompany" type="text" /></div>
           <div class="field"><label>Years of Experience</label><input id="profExp" type="number" step="0.5" min="0" /></div>
           <div class="field"><label>Min Match Score</label><input id="profMinScore" type="number" min="0" /></div>
+          <div class="field"><label>AI Min Keyword Score</label><input id="profAiMinScore" type="number" min="0" /></div>
+          <div class="field"><label>Max AI Jobs / Run</label><input id="profAiMaxJobs" type="number" min="1" max="100" /></div>
         </div>
         <div class="field"><label>Education</label><input id="profEducation" type="text" /></div>
         <div class="field"><label>Summary (also used in Copy Pitch)</label><textarea id="profSummary"></textarea></div>
@@ -331,8 +335,9 @@
         </div>
 
         <div class="card-actions" style="margin-top:14px">
-          <button class="btn-primary" onclick="saveProfile(false)">Save Profile</button>
-          <button class="btn-green" onclick="saveProfile(true)">Save &amp; Re-score Queue</button>
+          <button class="btn-primary" onclick="saveProfile(false, false)">Save Profile</button>
+          <button class="btn-green" onclick="saveProfile(true, false)">Save &amp; Re-score Queue</button>
+          <button id="aiRescoreBtn" class="btn-primary" onclick="saveProfile(true, true)">Save &amp; AI Match</button>
           <button class="btn-muted" onclick="toggleProfileView(false)">Back to Jobs</button>
         </div>
       </div>
@@ -482,6 +487,8 @@
       document.getElementById("profEducation").value = cand.education || "";
       document.getElementById("profSummary").value = cand.summary || "";
       document.getElementById("profMinScore").value = prefs.min_match_score ?? 30;
+      document.getElementById("profAiMinScore").value = prefs.ai_min_score ?? prefs.min_match_score ?? 30;
+      document.getElementById("profAiMaxJobs").value = prefs.ai_max_jobs_per_run ?? 30;
       document.getElementById("profRoles").value = (prefs.target_roles || []).join(", ");
       document.getElementById("profCompanies").value = (p.target_companies || []).join(", ");
 
@@ -539,6 +546,8 @@
         location_priority: newTiers,
         target_roles: splitCsv(document.getElementById("profRoles").value),
         min_match_score: parseInt(document.getElementById("profMinScore").value || "30", 10),
+        ai_min_score: parseInt(document.getElementById("profAiMinScore").value || "30", 10),
+        ai_max_jobs_per_run: parseInt(document.getElementById("profAiMaxJobs").value || "30", 10),
       };
       const newSkills = {};
       document.querySelectorAll("#profSkillsContainer .subcard").forEach((el, idx) => {
@@ -553,7 +562,7 @@
       return base;
     }
 
-    async function saveProfile(rescore) {
+    async function saveProfile(rescore, useAi = false) {
       let profileObj;
       try {
         profileObj = state.rawJsonOpen
@@ -563,10 +572,11 @@
         toast("Invalid JSON: " + err.message);
         return;
       }
+      if (useAi) toast("Running Gemini AI match on open queue...");
       const res = await api("/api/profile", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile: profileObj, rescore }),
+        body: JSON.stringify({ profile: profileObj, rescore, use_ai: useAi }),
       });
       const data = await res.json();
       state.profile = data.profile;
@@ -613,6 +623,9 @@
     async function loadStats() {
       const data = await (await api("/api/stats")).json();
       const s = data.stats;
+      const aiBadge = document.getElementById("aiBadge");
+      aiBadge.textContent = data.ai_enabled ? "Gemini AI" : "Keyword";
+      aiBadge.style.color = data.ai_enabled ? "var(--green)" : "var(--amber)";
       document.getElementById("stOpen").textContent = s.open;
       document.getElementById("stRemote").textContent = s.remote_open;
       document.getElementById("stKolkata").textContent = s.kolkata_open;
@@ -687,6 +700,7 @@
       const params = new URLSearchParams({ status: state.status, tier: state.tier, q, limit: "120" });
       const data = await (await api(`/api/jobs?${params}`)).json();
       const list = document.getElementById("jobsList");
+      state.jobsById = {};
 
       if (!data.jobs.length) {
         list.innerHTML = '<div class="card" style="text-align:center;color:var(--muted)">No matching jobs in this view.</div>';
@@ -694,9 +708,11 @@
       }
 
       list.innerHTML = data.jobs.map(j => {
+        state.jobsById[j.uid] = j;
         const tierCls = j.location_tier === "Remote" ? "tier-Remote" : (j.location_tier === "Kolkata" ? "tier-Kolkata" : "");
         const skills = (j.matched_skills || "").split(",").map(s => s.trim()).filter(Boolean).slice(0, 8);
         const isClosed = j.status === "applied" || j.status === "skipped";
+        const scoreLabel = j.ai_evaluated ? `AI ${j.score}` : `${j.score}`;
         return `
           <article class="card" id="job-${esc(j.uid)}">
             <div class="card-top">
@@ -704,18 +720,21 @@
                 <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:4px">
                   <span class="badge ${tierCls}">${esc(j.location_tier)}</span>
                   <span class="badge" style="color:var(--muted)">${esc(j.source)}</span>
+                  ${j.ai_evaluated ? `<span class="badge" style="color:var(--green)">Gemini Matched</span>` : ""}
                   ${j.status !== "new" ? `<span class="badge" style="color:#c084fc">${esc(j.status)}</span>` : ""}
                 </div>
                 <div class="card-title">${esc(j.title)}</div>
                 <div class="card-meta">${esc(j.company)} · ${esc(j.location)}${j.posted_at ? " · " + esc(j.posted_at) : ""}</div>
               </div>
-              <div class="score-pill">${esc(j.score)}</div>
+              <div class="score-pill">${esc(scoreLabel)}</div>
             </div>
+            ${j.ai_reason ? `<div class="subcard" style="margin:8px 0 4px;font-size:0.83rem;color:#e2e8f0"><strong>AI Fit:</strong> ${esc(j.ai_reason)}</div>` : ""}
             ${skills.length ? `<div class="skills">${skills.map(s => `<span class="skill-tag">${esc(s)}</span>`).join("")}</div>` : ""}
             <div class="desc" id="desc-${esc(j.uid)}">${esc(j.description || "No description saved.")}</div>
             <div class="card-actions">
               <a class="apply-link" href="${esc(j.url)}" target="_blank" rel="noopener noreferrer">Apply ↗</a>
               <button onclick="toggleDesc('${esc(j.uid)}')">Details</button>
+              ${j.ai_pitch ? `<button onclick="copyJobPitch('${esc(j.uid)}')">AI Pitch</button>` : ""}
               ${!isClosed
                 ? `<button class="btn-green" onclick="updateStatus('${esc(j.uid)}','applied')">Applied ✓</button>
                    <button class="btn-muted" onclick="updateStatus('${esc(j.uid)}','skipped')">Skip ✕</button>`
@@ -737,6 +756,33 @@
       });
       toast(`Marked as ${status}`);
       await Promise.all([loadStats(), loadJobs()]);
+    }
+
+    async function copyJobPitch(uid) {
+      const job = state.jobsById && state.jobsById[uid];
+      const text = (job && job.ai_pitch) || state.pitch || "";
+      if (!text) return;
+      await navigator.clipboard.writeText(text);
+      toast("AI pitch copied!");
+    }
+
+    async function shareForGemini() {
+      const data = await (await api("/api/digest?limit=15")).json();
+      const digest = data.digest || "";
+      if (!digest) {
+        toast("No open jobs to share yet.");
+        return;
+      }
+      if (navigator.share) {
+        try {
+          await navigator.share({ title: "Job Hunter Top Matches", text: digest });
+          return;
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        }
+      }
+      await navigator.clipboard.writeText(digest);
+      toast(`Copied top ${data.count} jobs! Paste into Gemini app.`);
     }
 
     async function copyPitch() {

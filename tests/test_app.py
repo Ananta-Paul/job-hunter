@@ -169,6 +169,88 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertEqual(rescore_resp.status_code, 200)
         self.assertEqual(rescore_resp.json()["rescored"], 2)
 
+        # Phone Gemini digest endpoint
+        digest_resp = requests.get(f"{self.base_url}/api/digest?limit=5", headers=headers, timeout=5)
+        self.assertEqual(digest_resp.status_code, 200)
+        digest_data = digest_resp.json()
+        self.assertGreaterEqual(digest_data["count"], 1)
+        self.assertIn("Full Stack React Node.js Developer", digest_data["digest"])
+
+    def test_deduplicated_ai_pipeline(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from src.pipeline import run_job_pipeline
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = JobStore(Path(tmpdir) / "pipe.db")
+            try:
+                profile = {
+                    "candidate": {"name": "Ananta Paul", "years_of_experience": 2.5},
+                    "preferences": {
+                        "location_priority": [{"label": "Remote", "keywords": ["remote"], "bonus": 30}],
+                        "target_roles": ["SAP CPI Developer"],
+                        "min_match_score": 30,
+                        "ai_min_score": 30,
+                        "ai_max_jobs_per_run": 10,
+                    },
+                    "skills": {"primary": {"weight": 15, "keywords": ["sap cpi", "groovy"]}},
+                    "target_companies": ["IBM"],
+                }
+                existing_job = JobRecord(
+                    source="IBM", company="IBM", title="SAP CPI Developer",
+                    location="Remote", url="https://example.com/1",
+                    description="SAP CPI and Groovy",
+                )
+                new_job = JobRecord(
+                    source="IBM", company="IBM", title="SAP CPI Integration Engineer",
+                    location="Remote", url="https://example.com/2",
+                    description="SAP CPI and Groovy iFlows",
+                )
+                low_job = JobRecord(
+                    source="Other", company="Other", title="Office Admin",
+                    location="On-site", url="https://example.com/3",
+                    description="Scheduling",
+                )
+
+                # Seed existing_job beforehand
+                from src.matcher import score_job
+                store.upsert_jobs([score_job(existing_job, profile)], min_score=30)
+
+                import json as _json
+
+                fake_resp = MagicMock()
+                fake_resp.json.return_value = {
+                    "candidates": [{
+                        "content": {
+                            "parts": [{
+                                "text": _json.dumps([{
+                                    "uid": new_job.uid,
+                                    "ai_score": 94,
+                                    "ai_reason": "Strong SAP CPI + Groovy match.",
+                                    "ai_pitch": "Hi IBM team, I have 2.5 yrs in SAP CPI.",
+                                }])
+                            }]
+                        }
+                    }]
+                }
+
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                     patch("src.pipeline.fetch_all", return_value=([existing_job, new_job, low_job], [])), \
+                     patch("src.ai_matcher.requests.post", return_value=fake_resp) as mock_post:
+                    res = run_job_pipeline(store, profile, {})
+
+                self.assertEqual(res["ai_candidates"], 1)
+                self.assertEqual(res["ai_evaluated"], 1)
+                self.assertEqual(mock_post.call_count, 1)
+
+                open_jobs = store.get_open_jobs(limit=10)
+                by_uid = {j["uid"]: j for j in open_jobs}
+                self.assertEqual(by_uid[new_job.uid]["ai_score"], 94)
+                self.assertEqual(by_uid[new_job.uid]["score"], 94)
+                self.assertEqual(by_uid[new_job.uid]["ai_evaluated"], 1)
+                self.assertEqual(by_uid[existing_job.uid]["ai_evaluated"], 0)
+            finally:
+                store.close()
+
     def test_mongo_store_import_and_cli_scripts(self) -> None:
         from src.storage import MongoJobStore
 

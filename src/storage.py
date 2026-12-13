@@ -12,8 +12,8 @@ from typing import Any
 from .models import JobRecord
 
 CSV_HEADERS = [
-    "uid", "status", "score", "location_tier", "company", "title", "location",
-    "source", "matched_skills", "url", "posted_at", "first_seen_at", "applied_at", "notes",
+    "uid", "status", "score", "keyword_score", "ai_score", "location_tier", "company", "title", "location",
+    "source", "matched_skills", "ai_reason", "url", "posted_at", "first_seen_at", "applied_at", "notes",
 ]
 
 _MONGO_CLIENTS: dict[tuple[str, str], Any] = {}
@@ -57,7 +57,12 @@ class JobStore:
                 location_tier TEXT NOT NULL,
                 url TEXT NOT NULL,
                 score INTEGER NOT NULL,
+                keyword_score INTEGER DEFAULT 0,
                 matched_skills TEXT NOT NULL,
+                ai_score INTEGER,
+                ai_reason TEXT DEFAULT '',
+                ai_pitch TEXT DEFAULT '',
+                ai_evaluated INTEGER DEFAULT 0,
                 description TEXT,
                 posted_at TEXT,
                 status TEXT NOT NULL DEFAULT 'new',
@@ -82,7 +87,34 @@ class JobStore:
             );
             """
         )
+        existing_cols = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(jobs)").fetchall()
+        }
+        migrations = [
+            ("keyword_score", "INTEGER DEFAULT 0"),
+            ("ai_score", "INTEGER"),
+            ("ai_reason", "TEXT DEFAULT ''"),
+            ("ai_pitch", "TEXT DEFAULT ''"),
+            ("ai_evaluated", "INTEGER DEFAULT 0"),
+        ]
+        for col, col_def in migrations:
+            if col not in existing_cols:
+                self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {col_def}")
         self.conn.commit()
+
+    def get_existing_uids(self, uids: list[str]) -> set[str]:
+        """Return subset of uids already stored in SQLite."""
+        found: set[str] = set()
+        for start in range(0, len(uids), 400):
+            chunk = uids[start : start + 400]
+            if not chunk:
+                continue
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self.conn.execute(
+                f"SELECT uid FROM jobs WHERE uid IN ({placeholders})", chunk
+            ).fetchall()
+            found.update(row["uid"] for row in rows)
+        return found
 
     def upsert_jobs(self, jobs: list[JobRecord], min_score: int) -> tuple[list[JobRecord], int]:
         """Insert new qualifying jobs and refresh last_seen_at for existing ones."""
@@ -91,10 +123,11 @@ class JobStore:
         updated_count = 0
 
         for job in jobs:
-            if job.score < min_score:
+            kw_score = job.keyword_score or job.score
+            if not job.ai_evaluated and kw_score < min_score:
                 continue
             existing = self.conn.execute(
-                "SELECT uid, status FROM jobs WHERE uid = ?", (job.uid,)
+                "SELECT uid, status, ai_evaluated FROM jobs WHERE uid = ?", (job.uid,)
             ).fetchone()
             skills_str = ", ".join(job.matched_skills)
             if existing is None:
@@ -102,26 +135,45 @@ class JobStore:
                     """
                     INSERT INTO jobs (
                         uid, source, company, title, location, location_tier,
-                        url, score, matched_skills, description, posted_at,
-                        status, first_seen_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
+                        url, score, keyword_score, matched_skills,
+                        ai_score, ai_reason, ai_pitch, ai_evaluated,
+                        description, posted_at, status, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
                     """,
                     (
                         job.uid, job.source, job.company, job.title, job.location,
-                        job.location_tier, job.url, job.score, skills_str,
+                        job.location_tier, job.url, job.score, kw_score, skills_str,
+                        job.ai_score, job.ai_reason, job.ai_pitch, int(job.ai_evaluated),
                         job.description, job.posted_at, now, now,
                     ),
                 )
                 newly_added.append(job)
             else:
-                self.conn.execute(
-                    """
-                    UPDATE jobs
-                    SET score = ?, matched_skills = ?, location_tier = ?, last_seen_at = ?
-                    WHERE uid = ?
-                    """,
-                    (job.score, skills_str, job.location_tier, now, job.uid),
-                )
+                if job.ai_evaluated:
+                    self.conn.execute(
+                        """
+                        UPDATE jobs
+                        SET score = ?, keyword_score = ?, matched_skills = ?, location_tier = ?,
+                            ai_score = ?, ai_reason = ?, ai_pitch = ?, ai_evaluated = 1,
+                            last_seen_at = ?
+                        WHERE uid = ?
+                        """,
+                        (
+                            job.score, kw_score, skills_str, job.location_tier,
+                            job.ai_score, job.ai_reason, job.ai_pitch, now, job.uid,
+                        ),
+                    )
+                else:
+                    # Keep previously computed AI score intact when refreshing from raw feed
+                    self.conn.execute(
+                        """
+                        UPDATE jobs
+                        SET score = CASE WHEN ai_evaluated = 1 THEN score ELSE ? END,
+                            keyword_score = ?, matched_skills = ?, location_tier = ?, last_seen_at = ?
+                        WHERE uid = ?
+                        """,
+                        (job.score, kw_score, skills_str, job.location_tier, now, job.uid),
+                    )
                 updated_count += 1
 
         self.conn.commit()
@@ -229,8 +281,8 @@ class JobStore:
         """Return all tracked jobs ordered for CSV export."""
         rows = self.conn.execute(
             """
-            SELECT uid, status, score, location_tier, company, title, location,
-                   source, matched_skills, url, posted_at, first_seen_at, applied_at, notes
+            SELECT uid, status, score, keyword_score, ai_score, location_tier, company, title, location,
+                   source, matched_skills, ai_reason, url, posted_at, first_seen_at, applied_at, notes
             FROM jobs
             ORDER BY
                 CASE status WHEN 'new' THEN 0 WHEN 'shortlisted' THEN 1 WHEN 'applied' THEN 2 ELSE 3 END,
@@ -265,10 +317,10 @@ class JobStore:
         )
         self.conn.commit()
 
-    def rescore_jobs(self, profile: dict[str, Any], scorer: Any) -> int:
-        """Recompute scores, location_tier, and matched_skills for stored jobs."""
+    def rescore_jobs(self, profile: dict[str, Any], scorer: Any, ai_evaluator: Any = None) -> int:
+        """Recompute keyword scores (and optionally AI evaluation on open jobs)."""
         rows = self.conn.execute("SELECT * FROM jobs").fetchall()
-        updated = 0
+        recs: list[tuple[str, str, JobRecord]] = []
         for row in rows:
             rec = JobRecord(
                 source=row["source"],
@@ -279,14 +331,40 @@ class JobStore:
                 description=row["description"] or "",
                 posted_at=row["posted_at"] or "",
             )
-            scored = scorer(rec, profile)
-            self.conn.execute(
-                "UPDATE jobs SET score = ?, location_tier = ?, matched_skills = ? WHERE uid = ?",
-                (scored.score, scored.location_tier, ", ".join(scored.matched_skills), row["uid"]),
-            )
-            updated += 1
+            scorer(rec, profile)
+            recs.append((row["uid"], row["status"], rec))
+
+        if ai_evaluator is not None:
+            min_kw = int(profile.get("preferences", {}).get("min_match_score", 30))
+            open_recs = [rec for _, status, rec in recs if status in ("new", "shortlisted") and rec.keyword_score >= min_kw]
+            ai_evaluator(open_recs, profile)
+
+        for uid, _, rec in recs:
+            if rec.ai_evaluated:
+                self.conn.execute(
+                    """
+                    UPDATE jobs
+                    SET score = ?, keyword_score = ?, location_tier = ?, matched_skills = ?,
+                        ai_score = ?, ai_reason = ?, ai_pitch = ?, ai_evaluated = 1
+                    WHERE uid = ?
+                    """,
+                    (
+                        rec.score, rec.keyword_score, rec.location_tier, ", ".join(rec.matched_skills),
+                        rec.ai_score, rec.ai_reason, rec.ai_pitch, uid,
+                    ),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE jobs
+                    SET score = CASE WHEN ai_evaluated = 1 THEN score ELSE ? END,
+                        keyword_score = ?, location_tier = ?, matched_skills = ?
+                    WHERE uid = ?
+                    """,
+                    (rec.score, rec.keyword_score, rec.location_tier, ", ".join(rec.matched_skills), uid),
+                )
         self.conn.commit()
-        return updated
+        return len(recs)
 
     def close(self) -> None:
         self.conn.close()
@@ -298,12 +376,17 @@ class MongoJobStore:
     backend_name = "mongodb"
 
     def __init__(self, uri: str, db_name: str = "job_hunter") -> None:
+        import certifi
         from pymongo import ASCENDING, DESCENDING, MongoClient
 
         key = (uri, db_name)
         client = _MONGO_CLIENTS.get(key)
         if client is None:
-            client = MongoClient(uri, serverSelectionTimeoutMS=10000)
+            client = MongoClient(
+                uri,
+                tlsCAFile=certifi.where(),
+                serverSelectionTimeoutMS=10000,
+            )
             _MONGO_CLIENTS[key] = client
         self.client = client
         self.db = client[db_name]
@@ -317,18 +400,33 @@ class MongoJobStore:
             self.runs_col.create_index([("ran_at", DESCENDING)])
             _MONGO_INDEXED.add(key)
 
+    def get_existing_uids(self, uids: list[str]) -> set[str]:
+        """Return subset of uids already stored in MongoDB."""
+        if not uids:
+            return set()
+        found: set[str] = set()
+        for start in range(0, len(uids), 500):
+            chunk = uids[start : start + 500]
+            found.update(
+                doc["uid"]
+                for doc in self.jobs_col.find({"uid": {"$in": chunk}}, {"_id": 0, "uid": 1})
+            )
+        return found
+
     def upsert_jobs(self, jobs: list[JobRecord], min_score: int) -> tuple[list[JobRecord], int]:
         """Bulk insert new qualifying jobs and refresh scores/timestamps for existing ones."""
         from pymongo import InsertOne, UpdateOne
 
-        qualifying = [j for j in jobs if j.score >= min_score]
+        qualifying = [
+            j for j in jobs if j.ai_evaluated or (j.keyword_score or j.score) >= min_score
+        ]
         if not qualifying:
             return [], 0
 
         uids = [j.uid for j in qualifying]
-        existing_uids = {
-            doc["uid"]
-            for doc in self.jobs_col.find({"uid": {"$in": uids}}, {"_id": 0, "uid": 1})
+        existing_docs = {
+            doc["uid"]: bool(doc.get("ai_evaluated", False))
+            for doc in self.jobs_col.find({"uid": {"$in": uids}}, {"_id": 0, "uid": 1, "ai_evaluated": 1})
         }
 
         now = _utc_now()
@@ -342,8 +440,9 @@ class MongoJobStore:
                 continue
             seen_batch.add(job.uid)
             skills_str = ", ".join(job.matched_skills)
+            kw_score = job.keyword_score or job.score
 
-            if job.uid not in existing_uids:
+            if job.uid not in existing_docs:
                 ops.append(
                     InsertOne(
                         {
@@ -355,7 +454,12 @@ class MongoJobStore:
                             "location_tier": job.location_tier,
                             "url": job.url,
                             "score": job.score,
+                            "keyword_score": kw_score,
                             "matched_skills": skills_str,
+                            "ai_score": job.ai_score,
+                            "ai_reason": job.ai_reason,
+                            "ai_pitch": job.ai_pitch,
+                            "ai_evaluated": bool(job.ai_evaluated),
                             "description": job.description,
                             "posted_at": job.posted_at,
                             "status": "new",
@@ -368,19 +472,26 @@ class MongoJobStore:
                 )
                 newly_added.append(job)
             else:
-                ops.append(
-                    UpdateOne(
-                        {"uid": job.uid},
+                set_doc: dict[str, Any] = {
+                    "keyword_score": kw_score,
+                    "matched_skills": skills_str,
+                    "location_tier": job.location_tier,
+                    "last_seen_at": now,
+                }
+                if job.ai_evaluated:
+                    set_doc.update(
                         {
-                            "$set": {
-                                "score": job.score,
-                                "matched_skills": skills_str,
-                                "location_tier": job.location_tier,
-                                "last_seen_at": now,
-                            }
-                        },
+                            "score": job.score,
+                            "ai_score": job.ai_score,
+                            "ai_reason": job.ai_reason,
+                            "ai_pitch": job.ai_pitch,
+                            "ai_evaluated": True,
+                        }
                     )
-                )
+                elif not existing_docs[job.uid]:
+                    set_doc["score"] = job.score
+
+                ops.append(UpdateOne({"uid": job.uid}, {"$set": set_doc}))
                 updated_count += 1
 
         if ops:
@@ -507,14 +618,15 @@ class MongoJobStore:
             upsert=True,
         )
 
-    def rescore_jobs(self, profile: dict[str, Any], scorer: Any) -> int:
-        """Recompute scores, location_tier, and matched_skills for stored jobs."""
+    def rescore_jobs(self, profile: dict[str, Any], scorer: Any, ai_evaluator: Any = None) -> int:
+        """Recompute keyword scores (and optionally AI evaluation on open jobs)."""
         from pymongo import UpdateOne
 
         docs = list(self.jobs_col.find({}, {"_id": 0}))
         if not docs:
             return 0
-        ops: list[Any] = []
+
+        recs: list[tuple[dict[str, Any], JobRecord]] = []
         for doc in docs:
             rec = JobRecord(
                 source=doc.get("source", ""),
@@ -525,19 +637,38 @@ class MongoJobStore:
                 description=doc.get("description", "") or "",
                 posted_at=doc.get("posted_at", "") or "",
             )
-            scored = scorer(rec, profile)
-            ops.append(
-                UpdateOne(
-                    {"uid": doc["uid"]},
+            scorer(rec, profile)
+            recs.append((doc, rec))
+
+        if ai_evaluator is not None:
+            min_kw = int(profile.get("preferences", {}).get("min_match_score", 30))
+            open_recs = [
+                rec for doc, rec in recs
+                if doc.get("status") in ("new", "shortlisted") and rec.keyword_score >= min_kw
+            ]
+            ai_evaluator(open_recs, profile)
+
+        ops: list[Any] = []
+        for doc, rec in recs:
+            set_doc: dict[str, Any] = {
+                "keyword_score": rec.keyword_score,
+                "location_tier": rec.location_tier,
+                "matched_skills": ", ".join(rec.matched_skills),
+            }
+            if rec.ai_evaluated:
+                set_doc.update(
                     {
-                        "$set": {
-                            "score": scored.score,
-                            "location_tier": scored.location_tier,
-                            "matched_skills": ", ".join(scored.matched_skills),
-                        }
-                    },
+                        "score": rec.score,
+                        "ai_score": rec.ai_score,
+                        "ai_reason": rec.ai_reason,
+                        "ai_pitch": rec.ai_pitch,
+                        "ai_evaluated": True,
+                    }
                 )
-            )
+            elif not doc.get("ai_evaluated", False):
+                set_doc["score"] = rec.score
+
+            ops.append(UpdateOne({"uid": doc["uid"]}, {"$set": set_doc}))
         if ops:
             self.jobs_col.bulk_write(ops, ordered=False)
         return len(ops)

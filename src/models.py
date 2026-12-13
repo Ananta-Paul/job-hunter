@@ -19,8 +19,13 @@ class JobRecord:
     posted_at: str = ""
     external_id: str = ""
     score: int = 0
+    keyword_score: int = 0
     location_tier: str = "Other"
     matched_skills: list[str] = field(default_factory=list)
+    ai_score: int | None = None
+    ai_reason: str = ""
+    ai_pitch: str = ""
+    ai_evaluated: bool = False
 
     @property
     def uid(self) -> str:
