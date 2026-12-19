@@ -21,3 +21,11 @@ services:
         sync: false
       - key: GEMINI_MODEL
         value: gemini-3-flash-preview
+      - key: GITHUB_TOKEN
+        sync: false
+      - key: GITHUB_REPO
+        value: Ananta-Paul/job-hunter
+      - key: GITHUB_WORKFLOW
+        value: daily_fetch.yml
+      - key: GITHUB_REF
+        value: main

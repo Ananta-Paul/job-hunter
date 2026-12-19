@@ -44,8 +44,13 @@ class StorageAndServerTests(unittest.TestCase):
                 url="https://example.com/job/1",
                 description="SAP Integration Suite and Groovy",
                 score=95,
+                keyword_score=95,
                 location_tier="Kolkata",
                 matched_skills=["sap cpi", "groovy"],
+                ai_score=95,
+                ai_reason="Strong SAP CPI fit",
+                ai_evaluated=True,
+                filter_status="filtered",
             )
             j2 = JobRecord(
                 source="Remotive",
@@ -55,11 +60,30 @@ class StorageAndServerTests(unittest.TestCase):
                 url="https://example.com/job/2",
                 description="React Next.js Node.js",
                 score=85,
+                keyword_score=85,
                 location_tier="Remote",
                 matched_skills=["react", "node.js"],
+                ai_score=85,
+                ai_reason="Strong full-stack fit",
+                ai_evaluated=True,
+                filter_status="filtered",
             )
-            store.upsert_jobs([j1, j2], min_score=30)
-            store.record_run(2, 2, [])
+            j_unfiltered = JobRecord(
+                source="IBM",
+                company="IBM",
+                title="SAP CPI Pending AI Role",
+                location="Remote",
+                url="https://example.com/job/pending",
+                description="SAP CPI, SAP Integration Suite, Groovy, REST, SOAP awaiting AI",
+                score=70,
+                keyword_score=70,
+                location_tier="Remote",
+                matched_skills=["sap cpi", "groovy"],
+                ai_evaluated=False,
+                filter_status="not_filtered",
+            )
+            store.upsert_jobs([j1, j2, j_unfiltered], min_score=30)
+            store.record_run(3, 2, [])
         finally:
             store.close()
 
@@ -113,8 +137,12 @@ class StorageAndServerTests(unittest.TestCase):
         headers = {"X-App-Pin": "2468"}
         stats = requests.get(f"{self.base_url}/api/stats", headers=headers, timeout=5).json()["stats"]
         self.assertEqual(stats["open"], 2)
+        self.assertEqual(stats["pending_ai"], 1)
         self.assertEqual(stats["remote_open"], 1)
         self.assertEqual(stats["kolkata_open"], 1)
+
+        all_visible = requests.get(f"{self.base_url}/api/jobs?status=all", headers=headers, timeout=5).json()["jobs"]
+        self.assertEqual({j["title"] for j in all_visible}, {"SAP CPI Developer", "Full Stack React Node.js Developer"})
 
         kol = requests.get(f"{self.base_url}/api/jobs?tier=Kolkata", headers=headers, timeout=5).json()["jobs"]
         self.assertEqual(len(kol), 1)
@@ -155,7 +183,7 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertEqual(put_resp.status_code, 200)
         put_data = put_resp.json()
         self.assertEqual(put_data["source"], "sqlite")
-        self.assertEqual(put_data["rescored"], 2)
+        self.assertEqual(put_data["rescored"], 3)
         self.assertIn("Ananta P.", put_data["pitch"])
 
         # Reload profile from DB to confirm persistence
@@ -167,7 +195,7 @@ class StorageAndServerTests(unittest.TestCase):
         # Direct rescore endpoint
         rescore_resp = requests.post(f"{self.base_url}/api/rescore", headers=headers, timeout=5)
         self.assertEqual(rescore_resp.status_code, 200)
-        self.assertEqual(rescore_resp.json()["rescored"], 2)
+        self.assertEqual(rescore_resp.json()["rescored"], 3)
 
         # Phone Gemini digest endpoint
         digest_resp = requests.get(f"{self.base_url}/api/digest?limit=5", headers=headers, timeout=5)
@@ -217,9 +245,14 @@ class StorageAndServerTests(unittest.TestCase):
                     description="Scheduling",
                 )
 
-                # Seed existing_job beforehand
+                # Seed existing_job as already AI-qualified ('filtered')
                 from src.matcher import score_job
-                store.upsert_jobs([score_job(existing_job, profile)], min_score=30)
+                score_job(existing_job, profile)
+                existing_job.ai_evaluated = True
+                existing_job.ai_score = 88
+                existing_job.score = 88
+                existing_job.filter_status = "filtered"
+                store.upsert_jobs([existing_job], min_score=30)
 
                 import json as _json
 
@@ -291,9 +324,24 @@ class StorageAndServerTests(unittest.TestCase):
                 self.assertEqual(by_uid[new_job.uid]["ai_score"], 94)
                 self.assertEqual(by_uid[new_job.uid]["score"], 94)
                 self.assertEqual(by_uid[new_job.uid]["ai_evaluated"], 1)
-                self.assertEqual(by_uid[existing_job.uid]["ai_evaluated"], 0)
+                self.assertEqual(by_uid[new_job.uid]["filter_status"], "filtered")
+                self.assertEqual(by_uid[existing_job.uid]["ai_evaluated"], 1)
                 self.assertNotIn(rejected_job.uid, by_uid)
                 self.assertIn(rejected_job.uid, store.get_existing_uids([rejected_job.uid]))
+
+                seen_row = dict(
+                    store.conn.execute(
+                        "SELECT * FROM seen_uids WHERE uid = ?", (rejected_job.uid,)
+                    ).fetchone()
+                )
+                self.assertEqual(seen_row["filter_status"], "not_matched")
+                self.assertEqual(seen_row["ai_score"], 35)
+                self.assertEqual(seen_row["title"], "Senior SAP CPI Lead Architect")
+                self.assertEqual(seen_row["company"], "IBM")
+                self.assertEqual(seen_row["url"], "https://example.com/4")
+                self.assertIsNone(
+                    store.conn.execute("SELECT uid FROM jobs WHERE uid = ?", (rejected_job.uid,)).fetchone()
+                )
             finally:
                 store.close()
 
@@ -342,6 +390,7 @@ class StorageAndServerTests(unittest.TestCase):
                     source="IBM", company="IBM", title="SAP CPI Developer",
                     location="Remote", url="https://example.com/sap-cpi",
                     description="SAP CPI Groovy OData", score=80,
+                    ai_score=80, ai_evaluated=True, filter_status="filtered",
                 )
                 store.upsert_jobs([bad_job, good_job], min_score=30)
                 store.rescore_jobs(profile, score_job)
@@ -361,10 +410,12 @@ class StorageAndServerTests(unittest.TestCase):
                 today_job = JobRecord(
                     source="IBM", company="IBM", title="SAP CPI Today",
                     location="Remote", url="https://example.com/today", score=90,
+                    ai_score=90, ai_evaluated=True, filter_status="filtered",
                 )
                 old_job = JobRecord(
                     source="IBM", company="IBM", title="SAP CPI Last Year",
                     location="Remote", url="https://example.com/old", score=80,
+                    ai_score=80, ai_evaluated=True, filter_status="filtered",
                 )
                 store.upsert_jobs([today_job, old_job], min_score=30)
                 last_year_ts = (now - timedelta(days=400)).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -434,6 +485,138 @@ class StorageAndServerTests(unittest.TestCase):
         self.assertEqual(merged["profile"]["firstName"], "Ananta")
         self.assertEqual(merged["profile"]["phone"], "+91 8967545085")
         self.assertEqual(len(merged["learnedFields"]), 2)
+
+    def test_github_workflow_dispatch_mode(self) -> None:
+        from unittest.mock import MagicMock, patch
+
+        fake_post_resp = MagicMock(ok=True, status_code=204, text="")
+        fake_get_resp = MagicMock(ok=True, status_code=200)
+        fake_get_resp.json.return_value = {
+            "workflow_runs": [{"status": "in_progress", "conclusion": None, "created_at": "2099-01-01T00:00:00Z"}]
+        }
+
+        with patch.dict(
+            os.environ,
+            {
+                "GITHUB_TOKEN": "ghp_test_token",
+                "GITHUB_REPO": "Ananta-Paul/job-hunter",
+                "GITHUB_WORKFLOW": "daily_fetch.yml",
+                "GITHUB_REF": "main",
+            },
+        ), patch("server.requests.post", return_value=fake_post_resp) as mock_post, \
+           patch("server.requests.get", return_value=fake_get_resp):
+            res = server.trigger_run(local=False, target="github")
+            self.assertTrue(res["started"])
+            self.assertEqual(res["mode"], "github_actions")
+            self.assertEqual(res["run_state"]["stage"], "queued_on_github")
+            self.assertIn(
+                "https://api.github.com/repos/Ananta-Paul/job-hunter/actions/workflows/daily_fetch.yml/dispatches",
+                mock_post.call_args[0][0],
+            )
+            status = server.run_status()["run_state"]
+            self.assertTrue(status["running"])
+            self.assertEqual(status["mode"], "github_actions")
+
+            # Explicit target="server" still runs on the server even when GITHUB_TOKEN is set
+            with patch("server.threading.Thread") as mock_thread:
+                srv_res = server.trigger_run(target="server")
+                self.assertTrue(srv_res["started"])
+                self.assertEqual(srv_res["mode"], "local")
+                mock_thread.return_value.start.assert_called_once()
+            with server._RUN_LOCK:
+                server._RUN_STATE["running"] = False
+
+            # Clean persisted run_state back to non-running for any subsequent checks
+            store = JobStore(server.DB_PATH)
+            try:
+                store.save_run_state({"running": False, "mode": "github_actions", "stage": "completed"})
+            finally:
+                store.close()
+
+        # Explicit target="github" without GITHUB_TOKEN returns 400
+        with patch.dict(os.environ, {"GITHUB_TOKEN": "", "GITHUB_REPO": ""}):
+            resp = requests.post(
+                f"{self.base_url}/api/run?target=github",
+                headers={"X-App-Pin": "2468"},
+                timeout=5,
+            )
+            self.assertEqual(resp.status_code, 400)
+
+    def test_two_phase_fetch_then_ai_filter_and_apply(self) -> None:
+        import json as _json
+        from unittest.mock import patch
+        from src.pipeline import run_fetch_and_stage
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_db = server.DB_PATH
+            server.DB_PATH = Path(tmpdir) / "two_phase.db"
+            try:
+                store = JobStore(server.DB_PATH)
+                try:
+                    profile = {
+                        "candidate": {"name": "Ananta Paul", "years_of_experience": 2.5},
+                        "preferences": {
+                            "location_priority": [{"label": "Remote", "keywords": ["remote"], "bonus": 30}],
+                            "target_roles": ["SAP CPI Developer"],
+                            "min_match_score": 30,
+                            "ai_min_score": 30,
+                            "ai_min_accept_score": 50,
+                            "ai_max_jobs_per_run": 10,
+                        },
+                        "skills": {"primary": {"weight": 15, "keywords": ["sap cpi", "groovy"]}},
+                        "target_companies": ["IBM"],
+                    }
+                    store.save_profile(profile)
+                    j_keep = JobRecord(
+                        source="IBM", company="IBM", title="SAP CPI Developer",
+                        location="Remote", url="https://example.com/keep",
+                        description="SAP CPI Groovy iFlows",
+                    )
+                    j_drop = JobRecord(
+                        source="IBM", company="IBM", title="Senior SAP CPI Director",
+                        location="Remote", url="https://example.com/drop",
+                        description="SAP CPI 15+ years",
+                    )
+
+                    # Phase 1 runs with NO GEMINI_API_KEY
+                    with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), \
+                         patch("src.pipeline.fetch_all", return_value=([j_keep, j_drop], [])):
+                        p1 = run_fetch_and_stage(store, profile, {}, mode="github_actions")
+
+                    self.assertEqual(p1["staged_unfiltered"], 2)
+                    self.assertEqual(store.get_stats()["open"], 0)
+                    self.assertEqual(store.get_stats()["pending_ai"], 2)
+                finally:
+                    store.close()
+
+                # /api/unfiltered returns both pending jobs + prompt
+                headers = {"X-App-Pin": "2468"}
+                unf = requests.get(f"{self.base_url}/api/unfiltered", headers=headers, timeout=5)
+                self.assertEqual(unf.status_code, 200)
+                self.assertEqual(unf.json()["pending"], 2)
+                self.assertIn("SCORE", unf.json()["prompt"].upper())
+
+                # /api/ai-filter/apply transitions keep -> filtered and drop -> not_matched
+                payload = _json.dumps([
+                    {"uid": j_keep.uid, "ai_score": 91, "ai_reason": "Great SAP CPI fit", "ai_pitch": "Hi IBM"},
+                    {"uid": j_drop.uid, "ai_score": 25, "ai_reason": "Too senior", "ai_pitch": ""},
+                ])
+                app_resp = requests.post(
+                    f"{self.base_url}/api/ai-filter/apply",
+                    headers=headers,
+                    json={"raw_json": payload},
+                    timeout=5,
+                )
+                self.assertEqual(app_resp.status_code, 200)
+                self.assertEqual(app_resp.json()["qualified"], 1)
+                self.assertEqual(app_resp.json()["not_matched"], 1)
+
+                stats_after = requests.get(f"{self.base_url}/api/stats", headers=headers, timeout=5).json()["stats"]
+                self.assertEqual(stats_after["open"], 1)
+                self.assertEqual(stats_after["pending_ai"], 0)
+                self.assertEqual(stats_after["not_matched"], 1)
+            finally:
+                server.DB_PATH = orig_db
 
 
 if __name__ == "__main__":

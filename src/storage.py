@@ -84,6 +84,7 @@ class JobStore:
                 ai_reason TEXT DEFAULT '',
                 ai_pitch TEXT DEFAULT '',
                 ai_evaluated INTEGER DEFAULT 0,
+                filter_status TEXT NOT NULL DEFAULT 'not_filtered',
                 description TEXT,
                 posted_at TEXT,
                 status TEXT NOT NULL DEFAULT 'new',
@@ -109,7 +110,11 @@ class JobStore:
 
             CREATE TABLE IF NOT EXISTS seen_uids (
                 uid TEXT PRIMARY KEY,
+                filter_status TEXT NOT NULL DEFAULT 'not_matched',
                 ai_score INTEGER,
+                title TEXT DEFAULT '',
+                company TEXT DEFAULT '',
+                url TEXT DEFAULT '',
                 seen_at TEXT NOT NULL
             );
             """
@@ -123,41 +128,109 @@ class JobStore:
             ("ai_reason", "TEXT DEFAULT ''"),
             ("ai_pitch", "TEXT DEFAULT ''"),
             ("ai_evaluated", "INTEGER DEFAULT 0"),
+            ("filter_status", "TEXT NOT NULL DEFAULT 'not_filtered'"),
         ]
         for col, col_def in migrations:
             if col not in existing_cols:
                 self.conn.execute(f"ALTER TABLE jobs ADD COLUMN {col} {col_def}")
+                if col == "filter_status":
+                    self.conn.execute(
+                        "UPDATE jobs SET filter_status = 'filtered' WHERE ai_evaluated = 1"
+                    )
+
+        seen_cols = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(seen_uids)").fetchall()
+        }
+        for col, col_def in (
+            ("filter_status", "TEXT NOT NULL DEFAULT 'not_matched'"),
+            ("title", "TEXT DEFAULT ''"),
+            ("company", "TEXT DEFAULT ''"),
+            ("url", "TEXT DEFAULT ''"),
+        ):
+            if col not in seen_cols:
+                self.conn.execute(f"ALTER TABLE seen_uids ADD COLUMN {col} {col_def}")
         self.conn.commit()
 
-    def get_existing_uids(self, uids: list[str]) -> set[str]:
-        """Return subset of uids already stored in jobs or seen_uids."""
+    def get_existing_uids(self, uids: list[str], include_unfiltered: bool = False) -> set[str]:
+        """Return subset of uids already finalized (filtered in jobs, or in seen_uids)."""
         found: set[str] = set()
+        jobs_clause = "" if include_unfiltered else "AND filter_status = 'filtered'"
         for start in range(0, len(uids), 400):
             chunk = uids[start : start + 400]
             if not chunk:
                 continue
             placeholders = ",".join("?" for _ in chunk)
-            for table in ("jobs", "seen_uids"):
-                rows = self.conn.execute(
-                    f"SELECT uid FROM {table} WHERE uid IN ({placeholders})", chunk
-                ).fetchall()
-                found.update(row["uid"] for row in rows)
+            rows = self.conn.execute(
+                f"SELECT uid FROM jobs WHERE uid IN ({placeholders}) {jobs_clause}", chunk
+            ).fetchall()
+            found.update(row["uid"] for row in rows)
+            seen_rows = self.conn.execute(
+                f"SELECT uid FROM seen_uids WHERE uid IN ({placeholders})", chunk
+            ).fetchall()
+            found.update(row["uid"] for row in seen_rows)
         return found
 
-    def _mark_seen_uid(self, uid: str, ai_score: int | None, now: str) -> None:
+    def get_unfiltered_jobs(self, limit: int = 120) -> list[JobRecord]:
+        """Fetch staged jobs with filter_status='not_filtered' awaiting AI evaluation."""
+        rows = self.conn.execute(
+            """
+            SELECT * FROM jobs
+            WHERE filter_status = 'not_filtered'
+            ORDER BY keyword_score DESC, score DESC, first_seen_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        recs: list[JobRecord] = []
+        for row in rows:
+            recs.append(
+                JobRecord(
+                    source=row["source"],
+                    company=row["company"],
+                    title=row["title"],
+                    location=row["location"],
+                    url=row["url"],
+                    description=row["description"] or "",
+                    posted_at=row["posted_at"] or "",
+                    score=int(row["score"] or 0),
+                    keyword_score=int(row["keyword_score"] or row["score"] or 0),
+                    location_tier=row["location_tier"],
+                    matched_skills=[s.strip() for s in (row["matched_skills"] or "").split(",") if s.strip()],
+                    filter_status="not_filtered",
+                )
+            )
+        return recs
+
+    def _mark_seen_uid(
+        self,
+        uid: str,
+        ai_score: int | None,
+        now: str,
+        *,
+        title: str = "",
+        company: str = "",
+        url: str = "",
+        filter_status: str = "not_matched",
+    ) -> None:
         self.conn.execute(
             """
-            INSERT INTO seen_uids (uid, ai_score, seen_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(uid) DO UPDATE SET ai_score = excluded.ai_score, seen_at = excluded.seen_at
+            INSERT INTO seen_uids (uid, filter_status, ai_score, title, company, url, seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(uid) DO UPDATE SET
+                filter_status = excluded.filter_status,
+                ai_score = excluded.ai_score,
+                title = COALESCE(NULLIF(excluded.title, ''), seen_uids.title),
+                company = COALESCE(NULLIF(excluded.company, ''), seen_uids.company),
+                url = COALESCE(NULLIF(excluded.url, ''), seen_uids.url),
+                seen_at = excluded.seen_at
             """,
-            (uid, ai_score, now),
+            (uid, filter_status, ai_score, title[:180], company[:120], url[:500], now),
         )
 
     def upsert_jobs(
         self, jobs: list[JobRecord], min_score: int, ai_min_accept_score: int = 50
     ) -> tuple[list[JobRecord], int]:
-        """Insert new qualifying jobs, store low-AI UIDs only in seen_uids, and refresh existing."""
+        """Stage/update jobs: AI-qualified -> filtered, rejected -> not_matched in seen_uids only."""
         now = _utc_now()
         newly_added: list[JobRecord] = []
         updated_count = 0
@@ -168,7 +241,17 @@ class JobStore:
                 continue
 
             if job.ai_evaluated and job.ai_score is not None and job.ai_score < ai_min_accept_score:
-                self._mark_seen_uid(job.uid, job.ai_score, now)
+                job.filter_status = "not_matched"
+                self._mark_seen_uid(
+                    job.uid,
+                    job.ai_score,
+                    now,
+                    title=job.title,
+                    company=job.company,
+                    url=job.url,
+                    filter_status="not_matched",
+                )
+                self.conn.execute("DELETE FROM jobs WHERE uid = ?", (job.uid,))
                 continue
 
             seen_row = self.conn.execute(
@@ -177,8 +260,10 @@ class JobStore:
             if seen_row is not None and not job.ai_evaluated:
                 continue
 
+            next_filter = "filtered" if job.ai_evaluated else (job.filter_status or "not_filtered")
+            job.filter_status = next_filter
             existing = self.conn.execute(
-                "SELECT uid, status, ai_evaluated FROM jobs WHERE uid = ?", (job.uid,)
+                "SELECT uid, status, ai_evaluated, filter_status FROM jobs WHERE uid = ?", (job.uid,)
             ).fetchone()
             skills_str = ", ".join(job.matched_skills)
             if existing is None:
@@ -187,18 +272,19 @@ class JobStore:
                     INSERT INTO jobs (
                         uid, source, company, title, location, location_tier,
                         url, score, keyword_score, matched_skills,
-                        ai_score, ai_reason, ai_pitch, ai_evaluated,
+                        ai_score, ai_reason, ai_pitch, ai_evaluated, filter_status,
                         description, posted_at, status, first_seen_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
                     """,
                     (
                         job.uid, job.source, job.company, job.title, job.location,
                         job.location_tier, job.url, job.score, kw_score, skills_str,
                         job.ai_score, job.ai_reason, job.ai_pitch, int(job.ai_evaluated),
-                        job.description, job.posted_at, now, now,
+                        next_filter, job.description, job.posted_at, now, now,
                     ),
                 )
-                newly_added.append(job)
+                if next_filter == "filtered":
+                    newly_added.append(job)
             else:
                 if job.ai_evaluated:
                     self.conn.execute(
@@ -206,7 +292,7 @@ class JobStore:
                         UPDATE jobs
                         SET score = ?, keyword_score = ?, matched_skills = ?, location_tier = ?,
                             ai_score = ?, ai_reason = ?, ai_pitch = ?, ai_evaluated = 1,
-                            last_seen_at = ?
+                            filter_status = 'filtered', last_seen_at = ?
                         WHERE uid = ?
                         """,
                         (
@@ -214,8 +300,10 @@ class JobStore:
                             job.ai_score, job.ai_reason, job.ai_pitch, now, job.uid,
                         ),
                     )
+                    if existing["filter_status"] != "filtered":
+                        newly_added.append(job)
                 else:
-                    # Keep previously computed AI score intact when refreshing from raw feed
+                    # Keep previously computed AI score & filtered status intact when refreshing
                     self.conn.execute(
                         """
                         UPDATE jobs
@@ -239,11 +327,11 @@ class JobStore:
         self.conn.commit()
 
     def get_open_jobs(self, limit: int = 50) -> list[dict[str, Any]]:
-        """Fetch top unapplied ('new' or 'shortlisted') jobs ordered by score."""
+        """Fetch top AI-qualified unapplied ('new' or 'shortlisted') jobs ordered by score."""
         rows = self.conn.execute(
             """
             SELECT * FROM jobs
-            WHERE status IN ('new', 'shortlisted')
+            WHERE filter_status = 'filtered' AND status IN ('new', 'shortlisted')
             ORDER BY score DESC, first_seen_at DESC
             LIMIT ?
             """,
@@ -261,8 +349,8 @@ class JobStore:
         tz_offset: int = 0,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Query jobs with status, location tier, date range, and keyword filters."""
-        clauses: list[str] = []
+        """Query AI-qualified jobs with status, location tier, date range, and keyword filters."""
+        clauses: list[str] = ["filter_status = 'filtered'"]
         params: list[Any] = []
 
         if status == "open":
@@ -293,7 +381,7 @@ class JobStore:
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
     def get_stats(self) -> dict[str, Any]:
-        """Return summary counts and latest run metadata."""
+        """Return summary counts (AI-qualified jobs only) and latest run metadata."""
         row = self.conn.execute(
             """
             SELECT
@@ -304,8 +392,13 @@ class JobStore:
                 SUM(CASE WHEN status IN ('new', 'shortlisted') AND location_tier = 'Remote' THEN 1 ELSE 0 END) AS remote_open,
                 SUM(CASE WHEN status IN ('new', 'shortlisted') AND location_tier = 'Kolkata' THEN 1 ELSE 0 END) AS kolkata_open
             FROM jobs
+            WHERE filter_status = 'filtered'
             """
         ).fetchone()
+        pending_ai = self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM jobs WHERE filter_status = 'not_filtered'"
+        ).fetchone()["cnt"]
+        not_matched = self.conn.execute("SELECT COUNT(*) AS cnt FROM seen_uids").fetchone()["cnt"]
         last_run = self.conn.execute(
             "SELECT ran_at, total_fetched, new_matched, errors FROM runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
@@ -316,6 +409,8 @@ class JobStore:
             "skipped": int((row["skipped_count"] if row else 0) or 0),
             "remote_open": int((row["remote_open"] if row else 0) or 0),
             "kolkata_open": int((row["kolkata_open"] if row else 0) or 0),
+            "pending_ai": int(pending_ai or 0),
+            "not_matched": int(not_matched or 0),
             "last_run": dict(last_run) if last_run else None,
         }
 
@@ -336,12 +431,13 @@ class JobStore:
         return cur.rowcount > 0
 
     def export_rows(self) -> list[dict[str, Any]]:
-        """Return all tracked jobs ordered for CSV export."""
+        """Return AI-qualified tracked jobs ordered for CSV export."""
         rows = self.conn.execute(
             """
             SELECT uid, status, score, keyword_score, ai_score, location_tier, company, title, location,
                    source, matched_skills, ai_reason, url, posted_at, first_seen_at, applied_at, notes
             FROM jobs
+            WHERE filter_status = 'filtered'
             ORDER BY
                 CASE status WHEN 'new' THEN 0 WHEN 'shortlisted' THEN 1 WHEN 'applied' THEN 2 ELSE 3 END,
                 score DESC
@@ -408,8 +504,31 @@ class JobStore:
         self.conn.commit()
         return {**clean, "updated_at": now}
 
+    def get_run_state(self) -> dict[str, Any] | None:
+        """Return persisted run_state from SQLite settings if present."""
+        row = self.conn.execute(
+            "SELECT value FROM settings WHERE key = 'run_state'"
+        ).fetchone()
+        if not row:
+            return None
+        data = json.loads(row["value"])
+        return data if isinstance(data, dict) else None
+
+    def save_run_state(self, state: dict[str, Any]) -> None:
+        """Persist run_state JSON into SQLite settings."""
+        now = _utc_now()
+        self.conn.execute(
+            """
+            INSERT INTO settings (key, value, updated_at)
+            VALUES ('run_state', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (json.dumps(state, ensure_ascii=False), now),
+        )
+        self.conn.commit()
+
     def rescore_jobs(self, profile: dict[str, Any], scorer: Any, ai_evaluator: Any = None) -> int:
-        """Recompute keyword scores (and optionally AI evaluation on open jobs)."""
+        """Recompute keyword scores (and optionally AI evaluation on open/not_filtered jobs)."""
         rows = self.conn.execute("SELECT * FROM jobs").fetchall()
         recs: list[tuple[str, str, bool, int | None, JobRecord]] = []
         for row in rows:
@@ -442,23 +561,30 @@ class JobStore:
         now = _utc_now()
         for uid, status, was_eval, prev_ai_score, rec in recs:
             if status == "new" and rec.keyword_score < min_kw:
-                self._mark_seen_uid(uid, prev_ai_score, now)
+                self._mark_seen_uid(
+                    uid, prev_ai_score, now, title=rec.title, company=rec.company, url=rec.url
+                )
                 self.conn.execute("DELETE FROM jobs WHERE uid = ?", (uid,))
                 continue
             if status == "new" and was_eval and not rec.ai_evaluated and prev_ai_score is not None and int(prev_ai_score) < ai_min_accept:
-                self._mark_seen_uid(uid, int(prev_ai_score), now)
+                self._mark_seen_uid(
+                    uid, int(prev_ai_score), now, title=rec.title, company=rec.company, url=rec.url
+                )
                 self.conn.execute("DELETE FROM jobs WHERE uid = ?", (uid,))
                 continue
             if rec.ai_evaluated:
                 if rec.ai_score is not None and rec.ai_score < ai_min_accept:
-                    self._mark_seen_uid(uid, rec.ai_score, now)
+                    self._mark_seen_uid(
+                        uid, rec.ai_score, now, title=rec.title, company=rec.company, url=rec.url
+                    )
                     self.conn.execute("DELETE FROM jobs WHERE uid = ?", (uid,))
                     continue
                 self.conn.execute(
                     """
                     UPDATE jobs
                     SET score = ?, keyword_score = ?, location_tier = ?, matched_skills = ?,
-                        ai_score = ?, ai_reason = ?, ai_pitch = ?, ai_evaluated = 1
+                        ai_score = ?, ai_reason = ?, ai_pitch = ?, ai_evaluated = 1,
+                        filter_status = 'filtered'
                     WHERE uid = ?
                     """,
                     (
@@ -510,29 +636,71 @@ class MongoJobStore:
 
         if key not in _MONGO_INDEXED:
             self.jobs_col.create_index([("uid", ASCENDING)], unique=True)
-            self.jobs_col.create_index([("status", ASCENDING), ("score", DESCENDING)])
+            self.jobs_col.create_index([("filter_status", ASCENDING), ("status", ASCENDING), ("score", DESCENDING)])
             self.runs_col.create_index([("ran_at", DESCENDING)])
             self.seen_col.create_index([("uid", ASCENDING)], unique=True)
             _MONGO_INDEXED.add(key)
 
-    def get_existing_uids(self, uids: list[str]) -> set[str]:
-        """Return subset of uids already stored in jobs or seen_uids."""
+    _FILTERED_CLAUSE: dict[str, Any] = {
+        "$or": [
+            {"filter_status": "filtered"},
+            {"filter_status": {"$exists": False}, "ai_evaluated": True},
+        ]
+    }
+
+    def get_existing_uids(self, uids: list[str], include_unfiltered: bool = False) -> set[str]:
+        """Return subset of uids already finalized (filtered in jobs, or in seen_uids)."""
         if not uids:
             return set()
         found: set[str] = set()
         for start in range(0, len(uids), 500):
             chunk = uids[start : start + 500]
-            for col in (self.jobs_col, self.seen_col):
-                found.update(
-                    doc["uid"]
-                    for doc in col.find({"uid": {"$in": chunk}}, {"_id": 0, "uid": 1})
-                )
+            jobs_q: dict[str, Any] = {"uid": {"$in": chunk}}
+            if not include_unfiltered:
+                jobs_q.update(self._FILTERED_CLAUSE)
+            found.update(
+                doc["uid"]
+                for doc in self.jobs_col.find(jobs_q, {"_id": 0, "uid": 1})
+            )
+            found.update(
+                doc["uid"]
+                for doc in self.seen_col.find({"uid": {"$in": chunk}}, {"_id": 0, "uid": 1})
+            )
         return found
+
+    def get_unfiltered_jobs(self, limit: int = 120) -> list[JobRecord]:
+        """Fetch staged jobs with filter_status='not_filtered' awaiting AI evaluation."""
+        from pymongo import DESCENDING
+
+        docs = self.jobs_col.find(
+            {"filter_status": "not_filtered"}, {"_id": 0}
+        ).sort([("keyword_score", DESCENDING), ("score", DESCENDING)]).limit(limit)
+        recs: list[JobRecord] = []
+        for doc in docs:
+            recs.append(
+                JobRecord(
+                    source=doc.get("source", ""),
+                    company=doc.get("company", ""),
+                    title=doc.get("title", ""),
+                    location=doc.get("location", ""),
+                    url=doc.get("url", ""),
+                    description=doc.get("description", "") or "",
+                    posted_at=doc.get("posted_at", "") or "",
+                    score=int(doc.get("score") or 0),
+                    keyword_score=int(doc.get("keyword_score") or doc.get("score") or 0),
+                    location_tier=doc.get("location_tier", "Other"),
+                    matched_skills=[
+                        s.strip() for s in str(doc.get("matched_skills") or "").split(",") if s.strip()
+                    ],
+                    filter_status="not_filtered",
+                )
+            )
+        return recs
 
     def upsert_jobs(
         self, jobs: list[JobRecord], min_score: int, ai_min_accept_score: int = 50
     ) -> tuple[list[JobRecord], int]:
-        """Bulk insert qualifying jobs, store low-AI UIDs in seen_uids only, and refresh existing."""
+        """Stage/update jobs: AI-qualified -> filtered, rejected -> not_matched in seen_uids only."""
         from pymongo import InsertOne, UpdateOne
 
         qualifying = [
@@ -543,8 +711,13 @@ class MongoJobStore:
 
         uids = [j.uid for j in qualifying]
         existing_docs = {
-            doc["uid"]: bool(doc.get("ai_evaluated", False))
-            for doc in self.jobs_col.find({"uid": {"$in": uids}}, {"_id": 0, "uid": 1, "ai_evaluated": 1})
+            doc["uid"]: {
+                "ai_evaluated": bool(doc.get("ai_evaluated", False)),
+                "filter_status": doc.get("filter_status") or ("filtered" if doc.get("ai_evaluated") else "not_filtered"),
+            }
+            for doc in self.jobs_col.find(
+                {"uid": {"$in": uids}}, {"_id": 0, "uid": 1, "ai_evaluated": 1, "filter_status": 1}
+            )
         }
         seen_uids = {
             doc["uid"]
@@ -554,6 +727,7 @@ class MongoJobStore:
         now = _utc_now()
         ops: list[Any] = []
         seen_ops: list[Any] = []
+        delete_uids: list[str] = []
         newly_added: list[JobRecord] = []
         updated_count = 0
         seen_batch: set[str] = set()
@@ -564,18 +738,33 @@ class MongoJobStore:
             seen_batch.add(job.uid)
 
             if job.ai_evaluated and job.ai_score is not None and job.ai_score < ai_min_accept_score:
+                job.filter_status = "not_matched"
                 seen_ops.append(
                     UpdateOne(
                         {"uid": job.uid},
-                        {"$set": {"uid": job.uid, "ai_score": job.ai_score, "seen_at": now}},
+                        {
+                            "$set": {
+                                "uid": job.uid,
+                                "filter_status": "not_matched",
+                                "ai_score": job.ai_score,
+                                "title": job.title[:180],
+                                "company": job.company[:120],
+                                "url": job.url[:500],
+                                "seen_at": now,
+                            }
+                        },
                         upsert=True,
                     )
                 )
+                if job.uid in existing_docs:
+                    delete_uids.append(job.uid)
                 continue
 
             if job.uid in seen_uids and not job.ai_evaluated:
                 continue
 
+            next_filter = "filtered" if job.ai_evaluated else (job.filter_status or "not_filtered")
+            job.filter_status = next_filter
             skills_str = ", ".join(job.matched_skills)
             kw_score = job.keyword_score or job.score
 
@@ -597,6 +786,7 @@ class MongoJobStore:
                             "ai_reason": job.ai_reason,
                             "ai_pitch": job.ai_pitch,
                             "ai_evaluated": bool(job.ai_evaluated),
+                            "filter_status": next_filter,
                             "description": job.description,
                             "posted_at": job.posted_at,
                             "status": "new",
@@ -607,7 +797,8 @@ class MongoJobStore:
                         }
                     )
                 )
-                newly_added.append(job)
+                if next_filter == "filtered":
+                    newly_added.append(job)
             else:
                 set_doc: dict[str, Any] = {
                     "keyword_score": kw_score,
@@ -623,9 +814,12 @@ class MongoJobStore:
                             "ai_reason": job.ai_reason,
                             "ai_pitch": job.ai_pitch,
                             "ai_evaluated": True,
+                            "filter_status": "filtered",
                         }
                     )
-                elif not existing_docs[job.uid]:
+                    if existing_docs[job.uid]["filter_status"] != "filtered":
+                        newly_added.append(job)
+                elif not existing_docs[job.uid]["ai_evaluated"]:
                     set_doc["score"] = job.score
 
                 ops.append(UpdateOne({"uid": job.uid}, {"$set": set_doc}))
@@ -633,6 +827,8 @@ class MongoJobStore:
 
         if seen_ops:
             self.seen_col.bulk_write(seen_ops, ordered=False)
+        if delete_uids:
+            self.jobs_col.delete_many({"uid": {"$in": delete_uids}})
         if ops:
             self.jobs_col.bulk_write(ops, ordered=False)
         return newly_added, updated_count
@@ -662,31 +858,36 @@ class MongoJobStore:
         tz_offset: int = 0,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Query jobs with status, location tier, date range, and keyword filters."""
+        """Query AI-qualified jobs with status, location tier, date range, and keyword filters."""
         from pymongo import DESCENDING
 
-        filt: dict[str, Any] = {}
+        clauses: list[dict[str, Any]] = [self._FILTERED_CLAUSE]
         if status == "open":
-            filt["status"] = {"$in": ["new", "shortlisted"]}
+            clauses.append({"status": {"$in": ["new", "shortlisted"]}})
         elif status and status != "all":
-            filt["status"] = status
+            clauses.append({"status": status})
 
         if tier and tier != "all":
-            filt["location_tier"] = tier
+            clauses.append({"location_tier": tier})
 
         cutoff = _date_cutoff_utc(date_range, tz_offset)
         if cutoff:
-            filt["first_seen_at"] = {"$gte": cutoff}
+            clauses.append({"first_seen_at": {"$gte": cutoff}})
 
         if query:
             rx = {"$regex": re.escape(query.strip()), "$options": "i"}
-            filt["$or"] = [
-                {"title": rx},
-                {"company": rx},
-                {"location": rx},
-                {"matched_skills": rx},
-            ]
+            clauses.append(
+                {
+                    "$or": [
+                        {"title": rx},
+                        {"company": rx},
+                        {"location": rx},
+                        {"matched_skills": rx},
+                    ]
+                }
+            )
 
+        filt: dict[str, Any] = {"$and": clauses} if len(clauses) > 1 else clauses[0]
         cursor = (
             self.jobs_col.find(filt, {"_id": 0})
             .sort([("score", DESCENDING), ("first_seen_at", DESCENDING)])
@@ -695,19 +896,22 @@ class MongoJobStore:
         return list(cursor)
 
     def get_stats(self) -> dict[str, Any]:
-        """Return summary counts and latest run metadata."""
+        """Return summary counts (AI-qualified jobs only) and latest run metadata."""
         from pymongo import DESCENDING
 
-        total = self.jobs_col.count_documents({})
-        open_count = self.jobs_col.count_documents({"status": {"$in": ["new", "shortlisted"]}})
-        applied_count = self.jobs_col.count_documents({"status": "applied"})
-        skipped_count = self.jobs_col.count_documents({"status": "skipped"})
+        f = self._FILTERED_CLAUSE
+        total = self.jobs_col.count_documents(f)
+        open_count = self.jobs_col.count_documents({"$and": [f, {"status": {"$in": ["new", "shortlisted"]}}]})
+        applied_count = self.jobs_col.count_documents({"$and": [f, {"status": "applied"}]})
+        skipped_count = self.jobs_col.count_documents({"$and": [f, {"status": "skipped"}]})
         remote_open = self.jobs_col.count_documents(
-            {"status": {"$in": ["new", "shortlisted"]}, "location_tier": "Remote"}
+            {"$and": [f, {"status": {"$in": ["new", "shortlisted"]}, "location_tier": "Remote"}]}
         )
         kolkata_open = self.jobs_col.count_documents(
-            {"status": {"$in": ["new", "shortlisted"]}, "location_tier": "Kolkata"}
+            {"$and": [f, {"status": {"$in": ["new", "shortlisted"]}, "location_tier": "Kolkata"}]}
         )
+        pending_ai = self.jobs_col.count_documents({"filter_status": "not_filtered"})
+        not_matched = self.seen_col.count_documents({})
         last_run = self.runs_col.find_one({}, {"_id": 0}, sort=[("ran_at", DESCENDING)])
         return {
             "total": int(total),
@@ -716,6 +920,8 @@ class MongoJobStore:
             "skipped": int(skipped_count),
             "remote_open": int(remote_open),
             "kolkata_open": int(kolkata_open),
+            "pending_ai": int(pending_ai),
+            "not_matched": int(not_matched),
             "last_run": last_run,
         }
 
@@ -735,11 +941,11 @@ class MongoJobStore:
         return True
 
     def export_rows(self) -> list[dict[str, Any]]:
-        """Return all tracked jobs ordered for CSV export."""
+        """Return AI-qualified tracked jobs ordered for CSV export."""
         from pymongo import DESCENDING
 
         status_rank = {"new": 0, "shortlisted": 1, "applied": 2}
-        docs = list(self.jobs_col.find({}, {"_id": 0}).sort([("score", DESCENDING)]))
+        docs = list(self.jobs_col.find(self._FILTERED_CLAUSE, {"_id": 0}).sort([("score", DESCENDING)]))
         docs.sort(key=lambda d: (status_rank.get(d.get("status", ""), 3), -(d.get("score") or 0)))
         return docs
 
@@ -789,6 +995,21 @@ class MongoJobStore:
         )
         return {**clean, "updated_at": now}
 
+    def get_run_state(self) -> dict[str, Any] | None:
+        """Return persisted run_state from MongoDB settings if present."""
+        doc = self.settings_col.find_one({"_id": "run_state"}, {"_id": 0, "value": 1})
+        if not doc or not isinstance(doc.get("value"), dict):
+            return None
+        return doc["value"]
+
+    def save_run_state(self, state: dict[str, Any]) -> None:
+        """Persist run_state JSON into MongoDB settings."""
+        self.settings_col.update_one(
+            {"_id": "run_state"},
+            {"$set": {"value": state, "updated_at": _utc_now()}},
+            upsert=True,
+        )
+
     def rescore_jobs(self, profile: dict[str, Any], scorer: Any, ai_evaluator: Any = None) -> int:
         """Recompute keyword scores (and optionally AI evaluation on open jobs)."""
         from pymongo import UpdateOne
@@ -835,7 +1056,17 @@ class MongoJobStore:
                 seen_ops.append(
                     UpdateOne(
                         {"uid": doc["uid"]},
-                        {"$set": {"uid": doc["uid"], "ai_score": doc.get("ai_score"), "seen_at": now}},
+                        {
+                            "$set": {
+                                "uid": doc["uid"],
+                                "filter_status": "not_matched",
+                                "ai_score": doc.get("ai_score"),
+                                "title": rec.title[:180],
+                                "company": rec.company[:120],
+                                "url": rec.url[:500],
+                                "seen_at": now,
+                            }
+                        },
                         upsert=True,
                     )
                 )
@@ -852,7 +1083,17 @@ class MongoJobStore:
                 seen_ops.append(
                     UpdateOne(
                         {"uid": doc["uid"]},
-                        {"$set": {"uid": doc["uid"], "ai_score": int(prev_ai_score), "seen_at": now}},
+                        {
+                            "$set": {
+                                "uid": doc["uid"],
+                                "filter_status": "not_matched",
+                                "ai_score": int(prev_ai_score),
+                                "title": rec.title[:180],
+                                "company": rec.company[:120],
+                                "url": rec.url[:500],
+                                "seen_at": now,
+                            }
+                        },
                         upsert=True,
                     )
                 )
@@ -862,7 +1103,17 @@ class MongoJobStore:
                 seen_ops.append(
                     UpdateOne(
                         {"uid": doc["uid"]},
-                        {"$set": {"uid": doc["uid"], "ai_score": rec.ai_score, "seen_at": now}},
+                        {
+                            "$set": {
+                                "uid": doc["uid"],
+                                "filter_status": "not_matched",
+                                "ai_score": rec.ai_score,
+                                "title": rec.title[:180],
+                                "company": rec.company[:120],
+                                "url": rec.url[:500],
+                                "seen_at": now,
+                            }
+                        },
                         upsert=True,
                     )
                 )
@@ -881,6 +1132,7 @@ class MongoJobStore:
                         "ai_reason": rec.ai_reason,
                         "ai_pitch": rec.ai_pitch,
                         "ai_evaluated": True,
+                        "filter_status": "filtered",
                     }
                 )
             elif not doc.get("ai_evaluated", False):

@@ -1,20 +1,41 @@
-name: Daily Job Fetch (Render Trigger)
+name: Job Hunter Fetch & Stage
 
 on:
   schedule:
-    - cron: "30 2 * * *" # 08:00 AM IST daily
+    - cron: "30 2 * * *"   # 08:00 AM IST daily
+    - cron: "30 6 * * *"   # 12:00 PM IST daily
+    - cron: "30 10 * * *"  # 04:00 PM IST daily
+    - cron: "30 14 * * *"  # 08:00 PM IST daily
   workflow_dispatch:
 
+concurrency:
+  group: job-hunter-fetch
+  cancel-in-progress: false
+
 jobs:
-  trigger-fetch:
+  fetch-and-stage:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - name: Wake Render & trigger background job fetch
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Fetch, keyword-filter, deduplicate, and stage in MongoDB
+        env:
+          MONGODB_URI: ${{ secrets.MONGODB_URI }}
+          MONGODB_DB: ${{ secrets.MONGODB_DB || 'job_hunter' }}
         run: |
-          if [ -z "${{ secrets.RENDER_APP_URL }}" ] || [ -z "${{ secrets.CRON_SECRET }}" ]; then
-            echo "Set RENDER_APP_URL and CRON_SECRET in repository secrets."
+          if [ -z "$MONGODB_URI" ]; then
+            echo "Missing MONGODB_URI secret in GitHub repository settings."
             exit 1
           fi
-          curl --fail --retry 3 --retry-delay 10 --max-time 60 \
-            -X POST "${{ secrets.RENDER_APP_URL }}/api/run" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}"
+          python run_daily.py --fetch-only

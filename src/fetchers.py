@@ -84,7 +84,7 @@ def fetch_amazon(cfg: dict[str, Any]) -> list[JobRecord]:
         return []
     jobs: list[JobRecord] = []
     limit = int(cfg.get("max_per_query", 20))
-    for query in cfg.get("queries", ["SAP"]):
+    for query in cfg.get("queries", ["SAP","Backend","Frontend"]):
         data = _get_json(
             "https://www.amazon.jobs/en/search.json",
             params={"base_query": query, "result_limit": limit},
@@ -448,8 +448,8 @@ def fetch_deloitte(cfg: dict[str, Any]) -> list[JobRecord]:
         return []
 
     jobs: list[JobRecord] = []
-    limit = int(cfg.get("max_per_query", 20))
-    queries = cfg.get("queries", ["SAP CPI", "Full Stack"])
+    limit = int(cfg.get("max_per_query", 50))
+    queries = cfg.get("queries", ["SAP CPI", "Full Stack","Backend","Frontend","Developer"])
 
     if cfg.get("south_asia_rss", True):
         for query in queries:
@@ -516,7 +516,7 @@ def fetch_capgemini(cfg: dict[str, Any]) -> list[JobRecord]:
     country_code = (cfg.get("country_code") or "en-in").strip()
     candidates: dict[str, dict[str, Any]] = {}
 
-    for query in cfg.get("queries", ["SAP", "React"]):
+    for query in cfg.get("queries", ["SAP", "React","Backend","Frontend"]):
         params: dict[str, Any] = {"search": query, "page": 1, "size": size}
         if country_code:
             params["country_code"] = country_code

@@ -309,10 +309,13 @@
         <div class="menu-wrap">
           <button id="moreMenuBtn" onclick="toggleTopMenu(event)" aria-label="More actions">⋯</button>
           <div id="topMenu" class="menu-popover hidden">
+            <button onclick="closeTopMenu(); triggerFetch('server')">Fetch (Server)</button>
+            <button onclick="closeTopMenu(); triggerFetch('github')">Fetch (GitHub)</button>
             <button class="mobile-only-menu-item" onclick="closeTopMenu(); shareForGemini()">Phone Gemini</button>
             <button class="mobile-only-menu-item" onclick="closeTopMenu(); copyPitch()">Copy Pitch</button>
             <button class="mobile-only-menu-item" onclick="closeTopMenu(); downloadCsv()">Export CSV</button>
             <button id="menuAiMatchBtn" onclick="closeTopMenu(); triggerAiRescore()">AI Match Open</button>
+            <button id="menuManualAiBtn" onclick="closeTopMenu(); openManualAiModal()">Phone Gemini Filter</button>
             <button id="menuLockBtn" class="mobile-only-menu-item hidden" style="color:var(--red)" onclick="closeTopMenu(); lockApp()">Lock App</button>
           </div>
         </div>
@@ -338,6 +341,27 @@
         <div class="stat-box" onclick="setStatus('open'); setTier('Remote')"><div id="stRemote" class="stat-val" style="color:var(--green)">0</div><div class="stat-lbl">Remote</div></div>
         <div class="stat-box" onclick="setStatus('open'); setTier('Kolkata')"><div id="stKolkata" class="stat-val" style="color:var(--amber)">0</div><div class="stat-lbl">Kolkata</div></div>
         <div class="stat-box" onclick="setStatus('applied')"><div id="stApplied" class="stat-val" style="color:#c084fc">0</div><div class="stat-lbl">Applied</div></div>
+      </div>
+
+      <div id="pendingAiBar" class="subcard hidden" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;border-color:rgba(56,189,248,0.45);background:rgba(56,189,248,0.08)">
+        <span id="pendingAiText" style="font-size:0.84rem;font-weight:600;color:var(--text)">0 jobs need AI filter</span>
+        <button id="pendingAiBtn" class="btn-primary" style="padding:7px 12px;min-height:34px;font-size:0.8rem;white-space:nowrap" onclick="triggerPendingAiFilter()">AI Filter</button>
+      </div>
+
+      <div id="manualAiModal" class="card hidden" style="border-color:var(--accent);margin-bottom:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <strong style="font-size:0.92rem">Phone Gemini Filter (No API Key)</strong>
+          <button class="btn-muted" style="padding:4px 9px;min-height:28px;font-size:0.78rem" onclick="closeManualAiModal()">Close</button>
+        </div>
+        <p class="subinfo" style="white-space:normal;margin-bottom:8px">1) Copy the pending jobs prompt, 2) paste into Gemini on your phone, 3) paste the JSON array reply below and tap Apply.</p>
+        <div class="card-actions" style="margin-top:0;margin-bottom:8px">
+          <button class="btn-primary" onclick="copyUnfilteredPrompt()">1. Copy Prompt</button>
+          <button onclick="shareUnfilteredPrompt()">Share to Phone Gemini</button>
+        </div>
+        <textarea id="manualAiJson" placeholder='Paste Gemini JSON array here: [{"uid":"...","ai_score":88,"ai_reason":"...","ai_pitch":"..."}]' style="min-height:90px;font-family:monospace;font-size:0.78rem"></textarea>
+        <div class="card-actions">
+          <button class="btn-green" onclick="applyManualAiJson()">2. Apply AI Statuses</button>
+        </div>
       </div>
 
       <div class="controls">
@@ -758,21 +782,104 @@
       document.getElementById("stApplied").textContent = s.applied;
 
       const rs = data.run_state || {};
+      const pendingCount = Number(s.pending_ai || 0);
+      const pendingBar = document.getElementById("pendingAiBar");
+      const pendingBtn = document.getElementById("pendingAiBtn");
+      if (pendingCount > 0) {
+        pendingBar.classList.remove("hidden");
+        document.getElementById("pendingAiText").textContent = `${pendingCount} job${pendingCount === 1 ? "" : "s"} need AI filter`;
+        pendingBtn.textContent = rs.running && rs.stage === "ai_matching" ? "Filtering..." : `AI Filter (${pendingCount})`;
+        pendingBtn.disabled = Boolean(rs.running);
+      } else {
+        pendingBar.classList.add("hidden");
+      }
+
       const btn = document.getElementById("fetchBtn");
       const banner = document.getElementById("runBanner");
       if (rs.running) {
         btn.disabled = true;
-        btn.textContent = "Fetching...";
-        banner.textContent = `Fetching jobs across portals (started ${rs.started_at || "now"})...`;
+        btn.textContent = rs.stage === "ai_matching" ? "AI..." : "Fetching...";
+        const via = rs.mode === "github_actions" ? "GitHub Workflow" : (rs.mode === "backend_ai" ? "Backend AI" : "Server");
+        banner.textContent = `${via}: ${rs.stage || "running"} (started ${rs.started_at || "now"})...`;
         schedulePoll();
       } else {
         btn.disabled = false;
         btn.textContent = "Fetch";
         const last = s.last_run;
-        banner.textContent = last
-          ? `Last: ${last.ran_at} · ${last.total_fetched} fetched · ${last.new_matched} new`
-          : "No fetch run recorded yet. Tap 'Fetch' to start.";
+        if (rs.error_message) {
+          banner.textContent = `Last run failed: ${rs.error_message}`;
+        } else {
+          banner.textContent = last
+            ? `Last: ${last.ran_at} · ${last.total_fetched} fetched · ${last.new_matched} qualified · ${s.not_matched || 0} skipped-AI`
+            : "No fetch run recorded yet. Tap 'Fetch' to start.";
+        }
       }
+    }
+
+    async function triggerPendingAiFilter() {
+      const btn = document.getElementById("pendingAiBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch("/api/ai-filter", { method: "POST", headers: authHeaders() });
+        if (res.status === 401) { showLock(); return; }
+        if (res.status === 400) {
+          btn.disabled = false;
+          toast("Backend API key not set — use Phone Gemini Filter.");
+          await openManualAiModal();
+          return;
+        }
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        toast(data.started ? `AI filtering ${data.pending} pending jobs...` : (data.message || "Already running"));
+        await loadStats();
+      } catch (err) {
+        btn.disabled = false;
+        toast("AI filter failed: " + err.message);
+      }
+    }
+
+    async function openManualAiModal() {
+      document.getElementById("manualAiModal").classList.remove("hidden");
+    }
+
+    function closeManualAiModal() {
+      document.getElementById("manualAiModal").classList.add("hidden");
+    }
+
+    async function copyUnfilteredPrompt() {
+      const data = await (await api("/api/unfiltered?limit=30")).json();
+      if (!data.pending) { toast("No pending not_filtered jobs."); return; }
+      await navigator.clipboard.writeText(data.prompt);
+      toast(`Copied prompt for ${data.pending} jobs!`);
+    }
+
+    async function shareUnfilteredPrompt() {
+      const data = await (await api("/api/unfiltered?limit=30")).json();
+      if (!data.pending) { toast("No pending not_filtered jobs."); return; }
+      if (navigator.share) {
+        try {
+          await navigator.share({ title: "AI Filter Pending Jobs", text: data.prompt });
+          return;
+        } catch (err) {
+          if (err && err.name === "AbortError") return;
+        }
+      }
+      await navigator.clipboard.writeText(data.prompt);
+      toast(`Copied prompt for ${data.pending} jobs!`);
+    }
+
+    async function applyManualAiJson() {
+      const raw = document.getElementById("manualAiJson").value.trim();
+      if (!raw) { toast("Paste Gemini JSON response first."); return; }
+      const res = await (await api("/api/ai-filter/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ raw_json: raw }),
+      })).json();
+      document.getElementById("manualAiJson").value = "";
+      closeManualAiModal();
+      await Promise.all([loadStats(), loadJobs()]);
+      toast(`Updated: ${res.qualified} filtered, ${res.not_matched} not matched`);
     }
 
     async function triggerAiRescore() {
@@ -786,18 +893,47 @@
       clearTimeout(state.pollTimer);
       state.pollTimer = setTimeout(async () => {
         const res = await (await api("/api/run-status")).json();
-        if (res.run_state.running) {
+        const rs = res.run_state || {};
+        if (rs.running) {
+          await loadStats();
           schedulePoll();
         } else {
           await Promise.all([loadStats(), loadJobs()]);
-          toast(`Fetch done: ${res.run_state.new_matches} new matches`);
+          if (rs.error_message) {
+            toast(`Task failed: ${rs.error_message}`);
+          } else if (rs.stage === "fetched_pending_ai") {
+            toast(`Staged ${rs.staged_unfiltered || 0} jobs for AI filter`);
+          } else {
+            toast(`Done: ${rs.new_matches || 0} AI qualified`);
+          }
         }
-      }, 3000);
+      }, 4000);
     }
 
-    async function triggerFetch() {
-      const res = await (await api("/api/run", { method: "POST" })).json();
-      toast(res.started ? "Background fetch started..." : "Fetch already running");
+    async function triggerFetch(target = "auto") {
+      const btn = document.getElementById("fetchBtn");
+      btn.disabled = true;
+      try {
+        const res = await fetch(`/api/run?target=${encodeURIComponent(target)}`, {
+          method: "POST",
+          headers: authHeaders(),
+        });
+        if (res.status === 401) { showLock(); return; }
+        if (!res.ok) {
+          let detail = await res.text();
+          try { detail = JSON.parse(detail).detail || detail; } catch {}
+          throw new Error(detail);
+        }
+        const data = await res.json();
+        const msg = data.started
+          ? (data.mode === "github_actions" ? "GitHub workflow triggered..." : "Server fetch started...")
+          : (data.message || "Fetch already running");
+        toast(msg);
+      } catch (err) {
+        btn.disabled = false;
+        toast("Fetch failed: " + err.message);
+        return;
+      }
       await loadStats();
     }
 

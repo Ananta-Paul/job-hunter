@@ -26,6 +26,7 @@ class JobRecord:
     ai_reason: str = ""
     ai_pitch: str = ""
     ai_evaluated: bool = False
+    filter_status: str = "not_filtered"  # not_filtered | filtered | not_matched
 
     @property
     def uid(self) -> str:

@@ -15,10 +15,17 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
+import requests
 
-from src.ai_matcher import ai_is_configured
+from src.ai_matcher import ai_is_configured, _compact_profile, _extract_json_payload
 from src.matcher import score_job
-from src.pipeline import make_ai_rescore_fn, run_job_pipeline
+from src.pipeline import (
+    apply_ai_evaluations,
+    make_ai_rescore_fn,
+    run_ai_filter_pending,
+    run_fetch_and_stage,
+    run_job_pipeline,
+)
 from src.storage import CSV_HEADERS, create_job_store, load_profile
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -73,12 +80,103 @@ class AutoFormSyncRequest(BaseModel):
     replace: bool = False
 
 
+class AiApplyRequest(BaseModel):
+    results: list[dict[str, Any]] | None = None
+    raw_json: str = ""
+
+
 def _app_pin() -> str:
     return os.getenv("APP_PIN", "").strip()
 
 
 def _cron_secret() -> str:
     return os.getenv("CRON_SECRET", "").strip() or _app_pin()
+
+
+def _github_cfg() -> dict[str, str]:
+    return {
+        "token": os.getenv("GITHUB_TOKEN", "").strip(),
+        "repo": os.getenv("GITHUB_REPO", "").strip(),
+        "workflow": os.getenv("GITHUB_WORKFLOW", "daily_fetch.yml").strip() or "daily_fetch.yml",
+        "ref": os.getenv("GITHUB_REF", "main").strip() or "main",
+    }
+
+
+def _github_dispatch_enabled() -> bool:
+    cfg = _github_cfg()
+    return bool(cfg["token"] and cfg["repo"])
+
+
+def _github_headers(token: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+
+
+def _dispatch_github_workflow() -> None:
+    cfg = _github_cfg()
+    url = f"https://api.github.com/repos/{cfg['repo']}/actions/workflows/{cfg['workflow']}/dispatches"
+    resp = requests.post(
+        url,
+        headers=_github_headers(cfg["token"]),
+        json={"ref": cfg["ref"]},
+        timeout=15,
+    )
+    if not resp.ok:
+        raise HTTPException(
+            status_code=502,
+            detail=f"GitHub workflow dispatch failed ({resp.status_code}): {resp.text[:250]}",
+        )
+
+
+def _sync_github_failure_if_needed(store: Any, state: dict[str, Any]) -> dict[str, Any]:
+    if not state.get("running") or state.get("mode") != "github_actions" or not _github_dispatch_enabled():
+        return state
+    cfg = _github_cfg()
+    url = f"https://api.github.com/repos/{cfg['repo']}/actions/workflows/{cfg['workflow']}/runs"
+    try:
+        resp = requests.get(
+            url,
+            headers=_github_headers(cfg["token"]),
+            params={"event": "workflow_dispatch", "per_page": 1},
+            timeout=8,
+        )
+        if not resp.ok:
+            return state
+        runs = resp.json().get("workflow_runs") or []
+        if not runs:
+            return state
+        latest = runs[0]
+        started_iso = str(state.get("started_at") or "").replace(" UTC", "Z").replace(" ", "T")
+        created_at = str(latest.get("created_at") or "")
+        if started_iso and created_at and created_at < started_iso[:19]:
+            return state
+        if latest.get("status") == "completed" and latest.get("conclusion") not in (None, "success"):
+            updated = {
+                **state,
+                "running": False,
+                "stage": "failed",
+                "error_message": f"GitHub Actions ended with '{latest.get('conclusion')}'",
+            }
+            if hasattr(store, "save_run_state"):
+                store.save_run_state(updated)
+            return updated
+    except Exception:
+        LOGGER.debug("GitHub status check skipped", exc_info=True)
+    return state
+
+
+def _current_run_state(store: Any) -> dict[str, Any]:
+    with _RUN_LOCK:
+        mem_state = dict(_RUN_STATE)
+    db_state = store.get_run_state() if hasattr(store, "get_run_state") else None
+    if not db_state:
+        return mem_state
+    if mem_state.get("running") and mem_state.get("mode") != "github_actions":
+        return mem_state
+    return _sync_github_failure_if_needed(store, db_state)
 
 
 def _extract_token(x_app_pin: str | None, authorization: str | None) -> str:
@@ -138,7 +236,7 @@ def _build_pitch(profile: dict[str, Any]) -> str:
     )
 
 
-def _execute_fetch_job() -> None:
+def _execute_fetch_job(fetch_only: bool = True) -> None:
     from datetime import datetime, timezone
 
     try:
@@ -146,7 +244,10 @@ def _execute_fetch_job() -> None:
         store = create_job_store(DB_PATH)
         try:
             profile, _ = load_profile(BASE_DIR, store)
-            result = run_job_pipeline(store, profile, sources)
+            if fetch_only:
+                result = run_fetch_and_stage(store, profile, sources, mode="local")
+            else:
+                result = run_job_pipeline(store, profile, sources, mode="local")
         finally:
             store.close()
 
@@ -154,12 +255,15 @@ def _execute_fetch_job() -> None:
             _RUN_STATE.update(
                 {
                     "running": False,
+                    "mode": "local",
+                    "stage": "fetched_pending_ai" if fetch_only else "completed",
                     "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
                     "fetched": len(result["raw_jobs"]),
-                    "new_matches": len(result["new_jobs"]),
+                    "new_matches": len(result.get("new_jobs", [])),
+                    "staged_unfiltered": result.get("staged_unfiltered", 0),
                     "refreshed": result["refreshed"],
-                    "ai_evaluated": result["ai_evaluated"],
-                    "ai_rejected": result["ai_rejected"],
+                    "ai_evaluated": result.get("ai_evaluated", 0),
+                    "ai_rejected": result.get("ai_rejected", 0),
                     "errors": result["errors"],
                     "error_message": None,
                 }
@@ -170,6 +274,45 @@ def _execute_fetch_job() -> None:
             _RUN_STATE.update(
                 {
                     "running": False,
+                    "stage": "failed",
+                    "error_message": str(exc),
+                }
+            )
+
+
+def _execute_ai_filter_job() -> None:
+    from datetime import datetime, timezone
+
+    try:
+        store = create_job_store(DB_PATH)
+        try:
+            profile, _ = load_profile(BASE_DIR, store)
+            result = run_ai_filter_pending(store, profile, mode="backend_ai")
+        finally:
+            store.close()
+
+        with _RUN_LOCK:
+            _RUN_STATE.update(
+                {
+                    "running": False,
+                    "mode": "backend_ai",
+                    "stage": "completed",
+                    "finished_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                    "new_matches": len(result["new_jobs"]),
+                    "ai_candidates": result["ai_candidates"],
+                    "ai_evaluated": result["ai_evaluated"],
+                    "ai_rejected": result["ai_rejected"],
+                    "errors": result["errors"],
+                    "error_message": None,
+                }
+            )
+    except Exception as exc:
+        LOGGER.exception("Backend AI filter failed")
+        with _RUN_LOCK:
+            _RUN_STATE.update(
+                {
+                    "running": False,
+                    "stage": "failed",
                     "error_message": str(exc),
                 }
             )
@@ -280,15 +423,15 @@ def get_stats() -> dict[str, Any]:
     try:
         stats = store.get_stats()
         backend = store.backend_name
+        run_state = _current_run_state(store)
     finally:
         store.close()
-    with _RUN_LOCK:
-        run_state = dict(_RUN_STATE)
     return {
         "stats": stats,
         "storage": backend,
         "auth_required": bool(_app_pin()),
         "ai_enabled": ai_is_configured(),
+        "github_dispatch": _github_dispatch_enabled(),
         "run_state": run_state,
     }
 
@@ -360,30 +503,217 @@ def set_job_status(uid: str, body: StatusUpdate) -> dict[str, Any]:
 
 
 @app.post("/api/run", dependencies=[Depends(require_run_auth)])
-def trigger_run() -> dict[str, Any]:
+def trigger_run(
+    local: bool = Query(default=False),
+    fetch_only: bool = Query(default=True),
+    target: Literal["auto", "server", "github"] = Query(default="auto"),
+) -> dict[str, Any]:
     from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if target == "github" and not _github_dispatch_enabled():
+        raise HTTPException(
+            status_code=400,
+            detail="GITHUB_TOKEN and GITHUB_REPO are not configured on this server.",
+        )
+
+    use_github = (
+        target == "github"
+        or (target == "auto" and not local and _github_dispatch_enabled())
+    )
+
+    if use_github:
+        store = create_job_store(DB_PATH)
+        try:
+            current = _current_run_state(store)
+            if current.get("running"):
+                return {
+                    "started": False,
+                    "mode": "github_actions",
+                    "message": "GitHub Actions fetch already in progress",
+                    "run_state": current,
+                }
+            _dispatch_github_workflow()
+            next_state = {
+                "running": True,
+                "mode": "github_actions",
+                "stage": "queued_on_github",
+                "started_at": now,
+                "finished_at": None,
+                "fetched": 0,
+                "new_matches": 0,
+                "staged_unfiltered": 0,
+                "refreshed": 0,
+                "ai_evaluated": 0,
+                "ai_rejected": 0,
+                "errors": [],
+                "error_message": None,
+            }
+            if hasattr(store, "save_run_state"):
+                store.save_run_state(next_state)
+        finally:
+            store.close()
+        return {"started": True, "mode": "github_actions", "run_state": next_state}
 
     with _RUN_LOCK:
         if _RUN_STATE["running"]:
-            return {"started": False, "message": "Fetch already in progress", "run_state": dict(_RUN_STATE)}
+            return {"started": False, "mode": "local", "message": "Fetch already in progress", "run_state": dict(_RUN_STATE)}
         _RUN_STATE.update(
             {
                 "running": True,
-                "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "mode": "local",
+                "stage": "fetching",
+                "started_at": now,
                 "error_message": None,
             }
         )
 
-    thread = threading.Thread(target=_execute_fetch_job, daemon=True)
+    thread = threading.Thread(target=_execute_fetch_job, args=(fetch_only,), daemon=True)
     thread.start()
     with _RUN_LOCK:
-        return {"started": True, "run_state": dict(_RUN_STATE)}
+        return {"started": True, "mode": "local", "run_state": dict(_RUN_STATE)}
+
+
+@app.post("/api/ai-filter", dependencies=[Depends(require_auth)])
+def trigger_ai_filter() -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    store = create_job_store(DB_PATH)
+    try:
+        current = _current_run_state(store)
+        if current.get("running"):
+            return {
+                "started": False,
+                "message": "A job task is already running",
+                "run_state": current,
+            }
+        pending = store.get_unfiltered_jobs(limit=250)
+    finally:
+        store.close()
+
+    if not pending:
+        return {"started": False, "pending": 0, "message": "No jobs need AI filtering."}
+
+    if not ai_is_configured():
+        raise HTTPException(
+            status_code=400,
+            detail="GEMINI_API_KEY is not set on backend. Use Phone Gemini manual filter or configure GEMINI_API_KEY.",
+        )
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    with _RUN_LOCK:
+        _RUN_STATE.update(
+            {
+                "running": True,
+                "mode": "backend_ai",
+                "stage": "ai_matching",
+                "started_at": now,
+                "ai_candidates": len(pending),
+                "ai_evaluated": 0,
+                "ai_rejected": 0,
+                "error_message": None,
+            }
+        )
+
+    thread = threading.Thread(target=_execute_ai_filter_job, daemon=True)
+    thread.start()
+    with _RUN_LOCK:
+        return {"started": True, "mode": "backend_ai", "pending": len(pending), "run_state": dict(_RUN_STATE)}
+
+
+@app.get("/api/unfiltered", dependencies=[Depends(require_auth)])
+def get_unfiltered(limit: int = Query(default=40, ge=1, le=120)) -> dict[str, Any]:
+    """Return pending 'not_filtered' jobs plus a ready-to-paste prompt for Phone Gemini."""
+    store = create_job_store(DB_PATH)
+    try:
+        profile, _ = load_profile(BASE_DIR, store)
+        pending = store.get_unfiltered_jobs(limit=limit)
+    finally:
+        store.close()
+
+    prof_summary = _compact_profile(profile)
+    jobs_payload = [
+        {
+            "uid": j.uid,
+            "company": j.company,
+            "title": j.title,
+            "location": j.location,
+            "location_tier": j.location_tier,
+            "keyword_score": j.keyword_score or j.score,
+            "matched_skills": j.matched_skills[:10],
+            "description": (j.description or "")[:600],
+        }
+        for j in pending
+    ]
+    prompt = (
+        "Score each job 0-100 for this candidate (Priority: Remote > Kolkata > India/Global, ~"
+        f"{prof_summary.get('years_of_experience', 2.5)} yrs exp).\n"
+        "Return ONLY a JSON array: "
+        '[{"uid":"...","ai_score":0-100,"ai_reason":"1-2 sentences","ai_pitch":"3-line outreach"}]\n\n'
+        f"PROFILE:\n{json.dumps(prof_summary, ensure_ascii=False)}\n\n"
+        f"JOBS:\n{json.dumps(jobs_payload, ensure_ascii=False)}"
+    )
+    return {"pending": len(jobs_payload), "jobs": jobs_payload, "prompt": prompt}
+
+
+@app.post("/api/ai-filter/apply", dependencies=[Depends(require_auth)])
+def apply_ai_filter_results(body: AiApplyRequest) -> dict[str, Any]:
+    """Apply AI scoring JSON (e.g. from Phone Gemini) to transition 'not_filtered' -> 'filtered'/'not_matched'."""
+    items = body.results
+    if items is None:
+        raw = (body.raw_json or "").strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail="Provide 'results' array or 'raw_json' string.")
+        try:
+            parsed = _extract_json_payload(raw)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise HTTPException(status_code=400, detail="AI response must be a JSON array.")
+        items = parsed
+
+    store = create_job_store(DB_PATH)
+    try:
+        profile, _ = load_profile(BASE_DIR, store)
+        pending = store.get_unfiltered_jobs(limit=500)
+        by_uid = {j.uid: j for j in pending}
+        matched_records = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            uid = str(item.get("uid", "")).strip()
+            rec = by_uid.get(uid)
+            if rec is None or item.get("ai_score") is None:
+                continue
+            ai_score = max(0, min(100, int(round(float(item["ai_score"])))))
+            rec.ai_score = ai_score
+            rec.score = ai_score
+            rec.ai_reason = str(item.get("ai_reason", "")).strip()[:500]
+            rec.ai_pitch = str(item.get("ai_pitch", "")).strip()[:900]
+            rec.ai_evaluated = True
+            matched_records.append(rec)
+
+        applied = apply_ai_evaluations(store, profile, matched_records)
+    finally:
+        store.close()
+
+    return {
+        "ok": True,
+        "evaluated": applied["ai_evaluated"],
+        "qualified": len(applied["qualified"]),
+        "not_matched": applied["ai_rejected"],
+    }
 
 
 @app.get("/api/run-status", dependencies=[Depends(require_auth)])
 def run_status() -> dict[str, Any]:
-    with _RUN_LOCK:
-        return {"run_state": dict(_RUN_STATE)}
+    store = create_job_store(DB_PATH)
+    try:
+        run_state = _current_run_state(store)
+    finally:
+        store.close()
+    return {"run_state": run_state}
 
 
 @app.get("/api/export.csv", dependencies=[Depends(require_auth)])
