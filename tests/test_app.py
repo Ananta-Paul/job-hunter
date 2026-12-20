@@ -615,6 +615,166 @@ class StorageAndServerTests(unittest.TestCase):
                 self.assertEqual(stats_after["open"], 1)
                 self.assertEqual(stats_after["pending_ai"], 0)
                 self.assertEqual(stats_after["not_matched"], 1)
+                self.assertEqual(stats_after["last_run"]["source_counts"], {"IBM": 2})
+            finally:
+                server.DB_PATH = orig_db
+
+    def test_apify_normalizer_and_fetcher(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from src.fetchers import fetch_apify
+
+        cfg = {
+            "enabled": True,
+            "mode": "run_async",
+            "poll_interval_secs": 0,
+            "actors": [
+                {"name": "LinkedIn (Apify)", "actor": "valig/linkedin-jobs-scraper", "runs": [{"keywords": "SAP CPI"}]},
+                {"name": "Naukri (Apify)", "actor": "valig/naukri-jobs-scraper", "runs": [{"keywords": "SAP CPI"}]},
+                {"name": "Indeed (Apify)", "actor": "valig/indeed-jobs-scraper", "runs": [{"title": "SAP CPI"}]},
+            ],
+        }
+
+        with patch.dict(os.environ, {"APIFY_TOKEN": ""}):
+            self.assertEqual(fetch_apify(cfg), [])
+
+        def _fake_post(url, headers=None, params=None, json=None, timeout=None):
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            if "valig~linkedin-jobs-scraper" in url:
+                resp.json.return_value = {"data": {"id": "run_ln1", "defaultDatasetId": "ds_ln1", "status": "RUNNING"}}
+            elif "valig~naukri-jobs-scraper" in url:
+                resp.json.return_value = {"data": {"id": "run_nk1", "defaultDatasetId": "ds_nk1", "status": "RUNNING"}}
+            else:
+                resp.json.return_value = {"data": {"id": "run_ind1", "defaultDatasetId": "ds_ind1", "status": "RUNNING"}}
+            return resp
+
+        def _fake_get(url, headers=None, params=None, timeout=None):
+            resp = MagicMock()
+            resp.raise_for_status.return_value = None
+            if "/actor-runs/" in url:
+                ds = "ds_" + url.split("run_")[-1]
+                resp.json.return_value = {"data": {"status": "SUCCEEDED", "defaultDatasetId": ds}}
+            elif "ds_ln1" in url:
+                resp.json.return_value = [{
+                    "id": "ln1",
+                    "url": "https://www.linkedin.com/jobs/view/ln1",
+                    "title": "SAP CPI Developer",
+                    "location": "Kolkata, West Bengal, India",
+                    "companyName": "TCS Partner",
+                    "description": "SAP Integration Suite and Groovy",
+                    "postedDate": "2026-12-19",
+                }]
+            elif "ds_nk1" in url:
+                resp.json.return_value = [{
+                    "id": "nk1",
+                    "url": "https://www.naukri.com/job-listings-sap-cpi-nk1",
+                    "title": "SAP CPI Consultant",
+                    "company": {"name": "Capgemini"},
+                    "description": {"full": "<p>Build iFlows in SAP CPI</p>"},
+                    "skills": {"preferred": ["SAP CPI", "Groovy"], "other": ["OData"]},
+                    "locations": [{"label": "Kolkata"}],
+                    "wfhType": "2",
+                    "createdDateText": "2026-12-19 10:00:00",
+                }]
+            else:
+                resp.json.return_value = [{
+                    "key": "ind1",
+                    "url": "https://in.indeed.com/viewjob?jk=ind1",
+                    "jobUrl": "https://careers.ibm.com/job/ind1",
+                    "title": "SAP Integration Engineer",
+                    "employer": {"name": "IBM"},
+                    "location": {"city": "Bengaluru", "admin1Code": "KA", "countryName": "India"},
+                    "description": "REST SOAP IDoc",
+                    "datePublished": "2026-12-19T00:00:00Z",
+                }]
+            return resp
+
+        fake_session = MagicMock()
+        fake_session.post.side_effect = _fake_post
+        fake_session.get.side_effect = _fake_get
+
+        with patch.dict(os.environ, {"APIFY_TOKEN": "apify_api_test"}), \
+             patch("src.fetchers._thread_session", return_value=fake_session), \
+             patch("src.fetchers.time.sleep"):
+            jobs = fetch_apify(cfg)
+
+        self.assertEqual(len(jobs), 3)
+        by_src = {j.source: j for j in jobs}
+        self.assertEqual(by_src["LinkedIn (Apify)"].company, "TCS Partner")
+        self.assertEqual(by_src["Naukri (Apify)"].company, "Capgemini")
+        self.assertIn("Remote", by_src["Naukri (Apify)"].location)
+        self.assertIn("Groovy", by_src["Naukri (Apify)"].description)
+        self.assertEqual(by_src["Indeed (Apify)"].company, "IBM")
+        self.assertEqual(by_src["Indeed (Apify)"].url, "https://careers.ibm.com/job/ind1")
+        self.assertEqual(by_src["Indeed (Apify)"].location, "Bengaluru, KA, India")
+
+    def test_skipped_job_deleted_after_one_week(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            store = JobStore(Path(tmpdir) / "skip_purge.db")
+            try:
+                recent_skip = JobRecord(
+                    source="IBM", company="IBM", title="SAP CPI Recent Skip",
+                    location="Remote", url="https://example.com/skip-recent",
+                    score=85, ai_score=85, ai_evaluated=True, filter_status="filtered",
+                )
+                old_skip = JobRecord(
+                    source="IBM", company="IBM", title="SAP CPI Old Skip",
+                    location="Remote", url="https://example.com/skip-old",
+                    score=80, ai_score=80, ai_evaluated=True, filter_status="filtered",
+                )
+                store.upsert_jobs([recent_skip, old_skip], min_score=30)
+                store.update_status(recent_skip.uid, "skipped")
+                store.update_status(old_skip.uid, "skipped")
+
+                now = datetime.now(timezone.utc)
+                two_days_ago = (now - timedelta(days=2)).strftime("%Y-%m-%d %H:%M:%S UTC")
+                eight_days_ago = (now - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S UTC")
+                store.conn.execute("UPDATE jobs SET skipped_at = ? WHERE uid = ?", (two_days_ago, recent_skip.uid))
+                store.conn.execute("UPDATE jobs SET skipped_at = ? WHERE uid = ?", (eight_days_ago, old_skip.uid))
+                store.conn.commit()
+
+                stats = store.get_stats()
+                self.assertEqual(stats["skipped"], 1)
+                remaining = store.list_jobs(status="skipped")
+                self.assertEqual([j["uid"] for j in remaining], [recent_skip.uid])
+                self.assertIn(old_skip.uid, store.get_existing_uids([old_skip.uid]))
+                seen_row = dict(store.conn.execute("SELECT * FROM seen_uids WHERE uid = ?", (old_skip.uid,)).fetchone())
+                self.assertEqual(seen_row["filter_status"], "skipped_expired")
+            finally:
+                store.close()
+
+    def test_auto_trigger_ai_after_github_workflow(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            orig_db = server.DB_PATH
+            server.DB_PATH = Path(tmpdir) / "auto_ai.db"
+            try:
+                store = JobStore(server.DB_PATH)
+                try:
+                    pending_job = JobRecord(
+                        source="IBM", company="IBM", title="SAP CPI Developer",
+                        location="Remote", url="https://example.com/auto-ai",
+                        description="SAP CPI Groovy",
+                        score=75, keyword_score=75, filter_status="not_filtered",
+                    )
+                    store.upsert_jobs([pending_job], min_score=30)
+                    store.save_run_state({
+                        "running": False,
+                        "mode": "github_actions",
+                        "stage": "fetched_pending_ai",
+                    })
+                finally:
+                    store.close()
+
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}), \
+                     patch("server._start_ai_filter_background", return_value={"running": True, "mode": "backend_ai", "stage": "ai_matching"}) as mock_start:
+                    rs = server.run_status()["run_state"]
+                    self.assertTrue(rs["running"])
+                    self.assertEqual(rs["stage"], "ai_matching")
+                    mock_start.assert_called_once()
             finally:
                 server.DB_PATH = orig_db
 

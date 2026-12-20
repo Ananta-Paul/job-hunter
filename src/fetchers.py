@@ -2,7 +2,9 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import logging
+import os
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import quote
 import xml.etree.ElementTree as ET
@@ -653,8 +655,209 @@ def fetch_infosys(cfg: dict[str, Any]) -> list[JobRecord]:
     )
 
 
-def fetch_all(sources_cfg: dict[str, Any]) -> tuple[list[JobRecord], list[str]]:
-    """Run every configured fetcher safely and collect jobs plus any source errors."""
+def _extract_apify_location(item: dict[str, Any]) -> str:
+    loc = item.get("location")
+    if isinstance(loc, dict):
+        parts = [loc.get("city"), loc.get("admin1Code"), loc.get("countryName")]
+        joined = ", ".join(str(p).strip() for p in parts if p)
+        if joined:
+            return joined
+    elif isinstance(loc, str) and loc.strip():
+        return loc.strip()
+
+    locs = item.get("locations")
+    if isinstance(locs, list):
+        labels = [
+            str(x.get("label")).strip()
+            for x in locs
+            if isinstance(x, dict) and x.get("label")
+        ]
+        if labels:
+            loc_str = ", ".join(labels)
+            if str(item.get("wfhType") or "") == "2" and "remote" not in loc_str.lower():
+                return f"Remote / {loc_str}"
+            return loc_str
+
+    if str(item.get("wfhType") or "") == "2":
+        return "Remote (India)"
+    return "India"
+
+
+def _extract_apify_company(item: dict[str, Any]) -> str:
+    if isinstance(item.get("companyName"), str) and item["companyName"].strip():
+        return item["companyName"].strip()
+    comp = item.get("company")
+    if isinstance(comp, dict) and comp.get("name"):
+        return str(comp["name"]).strip()
+    if isinstance(comp, str) and comp.strip():
+        return comp.strip()
+    emp = item.get("employer")
+    if isinstance(emp, dict) and emp.get("name"):
+        return str(emp["name"]).strip()
+    return "Unknown"
+
+
+def _extract_apify_description(item: dict[str, Any]) -> str:
+    desc = item.get("description")
+    if isinstance(desc, dict):
+        raw = desc.get("full") or desc.get("short") or ""
+    else:
+        raw = str(desc or item.get("jobDescription") or "")
+
+    skills = item.get("skills")
+    extra_skills: list[str] = []
+    if isinstance(skills, dict):
+        for bucket in ("preferred", "other"):
+            vals = skills.get(bucket)
+            if isinstance(vals, list):
+                extra_skills.extend(str(s).strip() for s in vals if s)
+    elif isinstance(skills, list):
+        extra_skills.extend(str(s).strip() for s in skills if s)
+
+    text = strip_html(raw)
+    if extra_skills:
+        text = f"{text} Skills: {', '.join(extra_skills)}".strip()
+    return text
+
+
+def _normalize_apify_item(source_name: str, item: dict[str, Any]) -> JobRecord | None:
+    if not isinstance(item, dict):
+        return None
+    title = str(item.get("title") or item.get("jobTitle") or item.get("positionName") or "").strip()
+    url = str(item.get("jobUrl") or item.get("url") or item.get("applyUrl") or item.get("link") or "").strip()
+    if not title or not url:
+        return None
+
+    return JobRecord(
+        source=source_name,
+        company=_extract_apify_company(item),
+        title=title,
+        location=_extract_apify_location(item),
+        url=url,
+        description=_extract_apify_description(item),
+        posted_at=str(
+            item.get("postedDate")
+            or item.get("datePublished")
+            or item.get("createdDateText")
+            or item.get("postedTimeAgo")
+            or ""
+        ),
+        external_id=str(item.get("id") or item.get("key") or ""),
+    )
+
+
+def fetch_apify(cfg: dict[str, Any]) -> list[JobRecord]:
+    """Fetch jobs from configured Apify Store actors when APIFY_TOKEN is set."""
+    if not cfg.get("enabled", True):
+        return []
+    token = os.getenv("APIFY_TOKEN", "").strip()
+    if not token:
+        LOGGER.info("APIFY_TOKEN not set; skipping Apify actors.")
+        return []
+
+    mode = (cfg.get("mode") or "run_async").strip().lower()
+    timeout_secs = int(cfg.get("timeout_secs", 300))
+    poll_interval = max(2, int(cfg.get("poll_interval_secs", 5)))
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+
+    tasks: list[tuple[str, str, dict[str, Any] | None]] = []
+    for actor_cfg in cfg.get("actors", []):
+        if not actor_cfg.get("enabled", True):
+            continue
+        raw_actor = (actor_cfg.get("actor") or "").strip()
+        if not raw_actor:
+            continue
+        actor_id = raw_actor.replace("/", "~")
+        source_name = (actor_cfg.get("name") or raw_actor).strip()
+        actor_mode = (actor_cfg.get("mode") or mode).strip().lower()
+        if actor_mode == "last_dataset":
+            tasks.append((source_name, actor_id, None))
+        else:
+            for run_input in actor_cfg.get("runs", []):
+                tasks.append((source_name, actor_id, run_input))
+
+    if not tasks:
+        return []
+
+    def _run_one(task: tuple[str, str, dict[str, Any] | None]) -> list[JobRecord]:
+        source_name, actor_id, run_input = task
+        try:
+            sess = _thread_session()
+            if run_input is None:
+                resp = sess.get(
+                    f"https://api.apify.com/v2/acts/{actor_id}/runs/last/dataset/items",
+                    headers=headers,
+                    params={"status": "SUCCEEDED", "clean": "true"},
+                    timeout=30,
+                )
+                resp.raise_for_status()
+                items = resp.json()
+            else:
+                # Start async run (returns immediately) then poll short HTTP requests to avoid long socket drops
+                start_resp = sess.post(
+                    f"https://api.apify.com/v2/acts/{actor_id}/runs",
+                    headers=headers,
+                    params={"timeout": timeout_secs},
+                    json=run_input,
+                    timeout=30,
+                )
+                start_resp.raise_for_status()
+                run_data = (start_resp.json() or {}).get("data") or {}
+                run_id = run_data.get("id")
+                dataset_id = run_data.get("defaultDatasetId")
+                if not run_id:
+                    return []
+
+                deadline = time.monotonic() + timeout_secs + 15
+                status = str(run_data.get("status") or "RUNNING")
+                while status in ("READY", "RUNNING") and time.monotonic() < deadline:
+                    time.sleep(poll_interval)
+                    poll_resp = sess.get(
+                        f"https://api.apify.com/v2/actor-runs/{run_id}",
+                        headers=headers,
+                        timeout=20,
+                    )
+                    poll_resp.raise_for_status()
+                    poll_data = (poll_resp.json() or {}).get("data") or {}
+                    status = str(poll_data.get("status") or status)
+                    dataset_id = poll_data.get("defaultDatasetId") or dataset_id
+
+                if not dataset_id or status in ("FAILED", "ABORTED"):
+                    LOGGER.warning("Apify run ended with status=%s (%s / %s)", status, source_name, actor_id)
+                    return []
+
+                ds_resp = sess.get(
+                    f"https://api.apify.com/v2/datasets/{dataset_id}/items",
+                    headers=headers,
+                    params={"clean": "true"},
+                    timeout=30,
+                )
+                ds_resp.raise_for_status()
+                items = ds_resp.json()
+
+            if not isinstance(items, list):
+                return []
+            out: list[JobRecord] = []
+            for item in items:
+                rec = _normalize_apify_item(source_name, item)
+                if rec is not None:
+                    out.append(rec)
+            return out
+        except Exception as exc:
+            LOGGER.warning("Apify task failed (%s / %s): %s", source_name, actor_id, exc)
+            return []
+
+    results: list[JobRecord] = []
+    for batch in _run_parallel(tasks, _run_one, max_workers=4):
+        results.extend(batch)
+    return results
+
+
+def fetch_all(
+    sources_cfg: dict[str, Any],
+    source_counts_out: dict[str, int] | None = None,
+) -> tuple[list[JobRecord], list[str]]:
+    """Run every configured fetcher concurrently where beneficial and collect jobs + errors."""
     adapters = [
         ("IBM Careers", lambda: fetch_ibm(sources_cfg.get("ibm", {}))),
         ("Amazon Jobs", lambda: fetch_amazon(sources_cfg.get("amazon", {}))),
@@ -666,6 +869,7 @@ def fetch_all(sources_cfg: dict[str, Any]) -> tuple[list[JobRecord], list[str]]:
         ("PwC Careers", lambda: fetch_pwc(sources_cfg.get("pwc", {}))),
         ("KPMG Careers", lambda: fetch_kpmg(sources_cfg.get("kpmg", {}))),
         ("Infosys Careers", lambda: fetch_infosys(sources_cfg.get("infosys", {}))),
+        ("Apify Actors", lambda: fetch_apify(sources_cfg.get("apify", {}))),
         ("Greenhouse MNCs", lambda: fetch_greenhouse(sources_cfg.get("greenhouse_boards", []))),
         ("Remotive", lambda: fetch_remotive(sources_cfg.get("remotive", {}))),
         ("Arbeitnow", lambda: fetch_arbeitnow(sources_cfg.get("arbeitnow", {}))),
@@ -675,15 +879,33 @@ def fetch_all(sources_cfg: dict[str, Any]) -> tuple[list[JobRecord], list[str]]:
 
     all_jobs: list[JobRecord] = []
     errors: list[str] = []
-    for name, fn in adapters:
+    counts: dict[str, int] = {}
+
+    def _exec_adapter(item: tuple[str, Callable[[], list[JobRecord]]]) -> tuple[str, list[JobRecord], str | None]:
+        name, fn = item
         try:
             fetched = fn()
             LOGGER.info("Fetched %d jobs from %s", len(fetched), name)
-            all_jobs.extend(fetched)
+            return name, fetched, None
         except Exception as exc:
             msg = f"{name}: {exc}"
             LOGGER.warning("Fetcher failed - %s", msg)
-            errors.append(msg)
+            return name, [], msg
+
+    for name, fetched, err in _run_parallel(adapters, _exec_adapter, max_workers=6):
+        if err:
+            errors.append(err)
+            continue
+        if name == "Apify Actors":
+            for job in fetched:
+                counts[job.source] = counts.get(job.source, 0) + 1
+        elif fetched:
+            counts[name] = len(fetched)
+        all_jobs.extend(fetched)
+
+    if source_counts_out is not None:
+        source_counts_out.clear()
+        source_counts_out.update(counts)
 
     # Deduplicate within the same run by uid
     deduped: dict[str, JobRecord] = {}

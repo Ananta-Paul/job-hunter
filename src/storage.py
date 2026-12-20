@@ -91,6 +91,7 @@ class JobStore:
                 first_seen_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL,
                 applied_at TEXT,
+                skipped_at TEXT,
                 notes TEXT DEFAULT ''
             );
 
@@ -129,6 +130,7 @@ class JobStore:
             ("ai_pitch", "TEXT DEFAULT ''"),
             ("ai_evaluated", "INTEGER DEFAULT 0"),
             ("filter_status", "TEXT NOT NULL DEFAULT 'not_filtered'"),
+            ("skipped_at", "TEXT"),
         ]
         for col, col_def in migrations:
             if col not in existing_cols:
@@ -136,6 +138,10 @@ class JobStore:
                 if col == "filter_status":
                     self.conn.execute(
                         "UPDATE jobs SET filter_status = 'filtered' WHERE ai_evaluated = 1"
+                    )
+                elif col == "skipped_at":
+                    self.conn.execute(
+                        "UPDATE jobs SET skipped_at = COALESCE(last_seen_at, first_seen_at) WHERE status = 'skipped' AND skipped_at IS NULL"
                     )
 
         seen_cols = {
@@ -149,6 +155,12 @@ class JobStore:
         ):
             if col not in seen_cols:
                 self.conn.execute(f"ALTER TABLE seen_uids ADD COLUMN {col} {col_def}")
+
+        runs_cols = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(runs)").fetchall()
+        }
+        if "source_counts" not in runs_cols:
+            self.conn.execute("ALTER TABLE runs ADD COLUMN source_counts TEXT DEFAULT '{}'")
         self.conn.commit()
 
     def get_existing_uids(self, uids: list[str], include_unfiltered: bool = False) -> set[str]:
@@ -318,11 +330,17 @@ class JobStore:
         self.conn.commit()
         return newly_added, updated_count
 
-    def record_run(self, total_fetched: int, new_matched: int, errors: list[str]) -> None:
+    def record_run(
+        self,
+        total_fetched: int,
+        new_matched: int,
+        errors: list[str],
+        source_counts: dict[str, int] | None = None,
+    ) -> None:
         """Log summary telemetry for a daily run."""
         self.conn.execute(
-            "INSERT INTO runs (ran_at, total_fetched, new_matched, errors) VALUES (?, ?, ?, ?)",
-            (_utc_now(), total_fetched, new_matched, " | ".join(errors)),
+            "INSERT INTO runs (ran_at, total_fetched, new_matched, errors, source_counts) VALUES (?, ?, ?, ?, ?)",
+            (_utc_now(), total_fetched, new_matched, " | ".join(errors), json.dumps(source_counts or {})),
         )
         self.conn.commit()
 
@@ -380,8 +398,41 @@ class JobStore:
         params.append(limit)
         return [dict(r) for r in self.conn.execute(sql, params).fetchall()]
 
+    def purge_expired_skipped(self, days: int = 7) -> int:
+        """Delete skipped jobs older than `days` from dashboard while retaining IDs in seen_uids."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        rows = self.conn.execute(
+            """
+            SELECT uid, ai_score, title, company, url
+            FROM jobs
+            WHERE status = 'skipped' AND COALESCE(skipped_at, last_seen_at, first_seen_at) < ?
+            """,
+            (cutoff,),
+        ).fetchall()
+        if not rows:
+            return 0
+        now = _utc_now()
+        uids = [r["uid"] for r in rows]
+        for r in rows:
+            self._mark_seen_uid(
+                r["uid"],
+                r["ai_score"],
+                now,
+                title=r["title"] or "",
+                company=r["company"] or "",
+                url=r["url"] or "",
+                filter_status="skipped_expired",
+            )
+        for start in range(0, len(uids), 400):
+            chunk = uids[start : start + 400]
+            placeholders = ",".join("?" for _ in chunk)
+            self.conn.execute(f"DELETE FROM jobs WHERE uid IN ({placeholders})", chunk)
+        self.conn.commit()
+        return len(rows)
+
     def get_stats(self) -> dict[str, Any]:
         """Return summary counts (AI-qualified jobs only) and latest run metadata."""
+        self.purge_expired_skipped(days=7)
         row = self.conn.execute(
             """
             SELECT
@@ -400,8 +451,14 @@ class JobStore:
         ).fetchone()["cnt"]
         not_matched = self.conn.execute("SELECT COUNT(*) AS cnt FROM seen_uids").fetchone()["cnt"]
         last_run = self.conn.execute(
-            "SELECT ran_at, total_fetched, new_matched, errors FROM runs ORDER BY id DESC LIMIT 1"
+            "SELECT ran_at, total_fetched, new_matched, errors, source_counts FROM runs ORDER BY id DESC LIMIT 1"
         ).fetchone()
+        last_run_dict = dict(last_run) if last_run else None
+        if last_run_dict is not None:
+            try:
+                last_run_dict["source_counts"] = json.loads(last_run_dict.get("source_counts") or "{}")
+            except Exception:
+                last_run_dict["source_counts"] = {}
         return {
             "total": int((row["total"] if row else 0) or 0),
             "open": int((row["open_count"] if row else 0) or 0),
@@ -411,21 +468,24 @@ class JobStore:
             "kolkata_open": int((row["kolkata_open"] if row else 0) or 0),
             "pending_ai": int(pending_ai or 0),
             "not_matched": int(not_matched or 0),
-            "last_run": dict(last_run) if last_run else None,
+            "last_run": last_run_dict,
         }
 
     def update_status(self, uid: str, status: str, notes: str = "") -> bool:
         """Update job application status ('new', 'shortlisted', 'applied', 'skipped')."""
-        applied_at = _utc_now() if status == "applied" else None
+        now = _utc_now()
+        applied_at = now if status == "applied" else None
+        skipped_at = now if status == "skipped" else None
         cur = self.conn.execute(
             """
             UPDATE jobs
             SET status = ?,
                 applied_at = CASE WHEN ? = 'applied' THEN COALESCE(applied_at, ?) ELSE applied_at END,
+                skipped_at = CASE WHEN ? = 'skipped' THEN COALESCE(skipped_at, ?) ELSE NULL END,
                 notes = CASE WHEN ? != '' THEN ? ELSE notes END
             WHERE uid = ?
             """,
-            (status, status, applied_at, notes, notes, uid),
+            (status, status, applied_at, status, skipped_at, notes, notes, uid),
         )
         self.conn.commit()
         return cur.rowcount > 0
@@ -833,7 +893,13 @@ class MongoJobStore:
             self.jobs_col.bulk_write(ops, ordered=False)
         return newly_added, updated_count
 
-    def record_run(self, total_fetched: int, new_matched: int, errors: list[str]) -> None:
+    def record_run(
+        self,
+        total_fetched: int,
+        new_matched: int,
+        errors: list[str],
+        source_counts: dict[str, int] | None = None,
+    ) -> None:
         """Log summary telemetry for a daily run."""
         self.runs_col.insert_one(
             {
@@ -841,6 +907,7 @@ class MongoJobStore:
                 "total_fetched": total_fetched,
                 "new_matched": new_matched,
                 "errors": " | ".join(errors),
+                "source_counts": source_counts or {},
             }
         )
 
@@ -895,10 +962,54 @@ class MongoJobStore:
         )
         return list(cursor)
 
+    def purge_expired_skipped(self, days: int = 7) -> int:
+        """Delete skipped jobs older than `days` from MongoDB jobs while keeping IDs in seen_uids."""
+        from pymongo import UpdateOne
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S UTC")
+        expired = list(
+            self.jobs_col.find(
+                {
+                    "status": "skipped",
+                    "$or": [
+                        {"skipped_at": {"$lt": cutoff}},
+                        {"skipped_at": {"$exists": False}, "last_seen_at": {"$lt": cutoff}},
+                        {"skipped_at": None, "last_seen_at": {"$lt": cutoff}},
+                    ],
+                },
+                {"_id": 0, "uid": 1, "ai_score": 1, "title": 1, "company": 1, "url": 1},
+            )
+        )
+        if not expired:
+            return 0
+        now = _utc_now()
+        seen_ops = [
+            UpdateOne(
+                {"uid": d["uid"]},
+                {
+                    "$set": {
+                        "uid": d["uid"],
+                        "filter_status": "skipped_expired",
+                        "ai_score": d.get("ai_score"),
+                        "title": str(d.get("title") or "")[:180],
+                        "company": str(d.get("company") or "")[:120],
+                        "url": str(d.get("url") or "")[:500],
+                        "seen_at": now,
+                    }
+                },
+                upsert=True,
+            )
+            for d in expired
+        ]
+        self.seen_col.bulk_write(seen_ops, ordered=False)
+        self.jobs_col.delete_many({"uid": {"$in": [d["uid"] for d in expired]}})
+        return len(expired)
+
     def get_stats(self) -> dict[str, Any]:
         """Return summary counts (AI-qualified jobs only) and latest run metadata."""
         from pymongo import DESCENDING
 
+        self.purge_expired_skipped(days=7)
         f = self._FILTERED_CLAUSE
         total = self.jobs_col.count_documents(f)
         open_count = self.jobs_col.count_documents({"$and": [f, {"status": {"$in": ["new", "shortlisted"]}}]})
@@ -927,17 +1038,27 @@ class MongoJobStore:
 
     def update_status(self, uid: str, status: str, notes: str = "") -> bool:
         """Update job application status ('new', 'shortlisted', 'applied', 'skipped')."""
+        now = _utc_now()
         set_fields: dict[str, Any] = {"status": status}
+        unset_fields: dict[str, Any] = {}
         if notes:
             set_fields["notes"] = notes
 
-        existing = self.jobs_col.find_one({"uid": uid}, {"_id": 0, "applied_at": 1})
+        existing = self.jobs_col.find_one({"uid": uid}, {"_id": 0, "applied_at": 1, "skipped_at": 1})
         if existing is None:
             return False
         if status == "applied" and not existing.get("applied_at"):
-            set_fields["applied_at"] = _utc_now()
+            set_fields["applied_at"] = now
+        if status == "skipped":
+            if not existing.get("skipped_at"):
+                set_fields["skipped_at"] = now
+        else:
+            unset_fields["skipped_at"] = ""
 
-        self.jobs_col.update_one({"uid": uid}, {"$set": set_fields})
+        update_doc: dict[str, Any] = {"$set": set_fields}
+        if unset_fields:
+            update_doc["$unset"] = unset_fields
+        self.jobs_col.update_one({"uid": uid}, update_doc)
         return True
 
     def export_rows(self) -> list[dict[str, Any]]:

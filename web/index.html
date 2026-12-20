@@ -265,6 +265,53 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    .ticker-wrap {
+      overflow: hidden;
+      white-space: nowrap;
+      background: rgba(15, 23, 42, 0.75);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 6px 10px;
+      margin-bottom: 9px;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .ticker-track {
+      display: inline-flex;
+      align-items: center;
+      width: max-content;
+      animation: ticker-ltr 32s linear infinite;
+      will-change: transform;
+    }
+    .ticker-wrap:hover .ticker-track,
+    .ticker-wrap:active .ticker-track {
+      animation-play-state: paused;
+    }
+    .ticker-seg {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding-right: 28px;
+    }
+    .ticker-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-weight: 600;
+    }
+    .ticker-pill b { color: var(--accent); font-weight: 700; }
+    @keyframes ticker-ltr {
+      0% { transform: translateX(-50%); }
+      100% { transform: translateX(0%); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .ticker-track { animation: none; }
+    }
     .lock-wrap {
       max-width: 380px;
       margin: 70px auto;
@@ -302,21 +349,13 @@
       <div id="topActions" class="top-actions hidden">
         <button id="fetchBtn" class="btn-primary" onclick="triggerFetch()">Fetch</button>
         <button id="profileToggleBtn" onclick="toggleProfileView()">Profile</button>
-        <button class="desktop-only-action" id="geminiShareBtn" onclick="shareForGemini()">Phone Gemini</button>
-        <button class="desktop-only-action" id="pitchBtn" onclick="copyPitch()">Copy Pitch</button>
-        <button class="desktop-only-action" onclick="downloadCsv()">CSV</button>
-        <button class="desktop-only-action btn-muted hidden" id="lockBtn" onclick="lockApp()">Lock</button>
         <div class="menu-wrap">
           <button id="moreMenuBtn" onclick="toggleTopMenu(event)" aria-label="More actions">⋯</button>
           <div id="topMenu" class="menu-popover hidden">
             <button onclick="closeTopMenu(); triggerFetch('server')">Fetch (Server)</button>
             <button onclick="closeTopMenu(); triggerFetch('github')">Fetch (GitHub)</button>
-            <button class="mobile-only-menu-item" onclick="closeTopMenu(); shareForGemini()">Phone Gemini</button>
-            <button class="mobile-only-menu-item" onclick="closeTopMenu(); copyPitch()">Copy Pitch</button>
-            <button class="mobile-only-menu-item" onclick="closeTopMenu(); downloadCsv()">Export CSV</button>
-            <button id="menuAiMatchBtn" onclick="closeTopMenu(); triggerAiRescore()">AI Match Open</button>
-            <button id="menuManualAiBtn" onclick="closeTopMenu(); openManualAiModal()">Phone Gemini Filter</button>
-            <button id="menuLockBtn" class="mobile-only-menu-item hidden" style="color:var(--red)" onclick="closeTopMenu(); lockApp()">Lock App</button>
+            <button onclick="closeTopMenu(); downloadCsv()">Export CSV</button>
+            <button id="menuLockBtn" class="hidden" style="color:var(--red)" onclick="closeTopMenu(); lockApp()">Lock App</button>
           </div>
         </div>
       </div>
@@ -335,7 +374,7 @@
 
   <main id="appMain" class="container hidden">
     <section id="jobsSection">
-      <div id="runBanner" class="subinfo"></div>
+      <div id="runBanner" class="ticker-wrap"></div>
       <div class="stats-grid">
         <div class="stat-box" onclick="setStatus('open'); setTier('all')"><div id="stOpen" class="stat-val">0</div><div class="stat-lbl">Open</div></div>
         <div class="stat-box" onclick="setStatus('open'); setTier('Remote')"><div id="stRemote" class="stat-val" style="color:var(--green)">0</div><div class="stat-lbl">Remote</div></div>
@@ -444,10 +483,9 @@
         </div>
 
         <div class="card-actions" style="margin-top:14px">
-          <button class="btn-primary" onclick="saveProfile(false, false)">Save Profile</button>
-          <button class="btn-green" onclick="saveProfile(true, false)">Save &amp; Re-score Queue</button>
-          <button id="aiRescoreBtn" class="btn-primary" onclick="saveProfile(true, true)">Save &amp; AI Match</button>
-          <button class="btn-muted" onclick="toggleProfileView(false)">Back to Jobs</button>
+          <button class="btn-primary" onclick="saveProfile(false, false)">Save</button>
+          <button id="aiRescoreBtn" class="btn-green" onclick="saveProfile(true, true)">Save &amp; AI Match</button>
+          <button class="btn-muted" onclick="toggleProfileView(false)">Back</button>
         </div>
       </div>
     </section>
@@ -507,8 +545,7 @@
       document.getElementById("appMain").classList.remove("hidden");
       document.getElementById("topActions").classList.remove("hidden");
       if (state.authRequired) {
-        document.getElementById("lockBtn").classList.remove("hidden");
-        document.getElementById("menuLockBtn").classList.remove("hidden");
+        document.getElementById("menuLockBtn")?.classList.remove("hidden");
       }
     }
 
@@ -785,11 +822,11 @@
       const pendingCount = Number(s.pending_ai || 0);
       const pendingBar = document.getElementById("pendingAiBar");
       const pendingBtn = document.getElementById("pendingAiBtn");
-      if (pendingCount > 0) {
+      if (pendingCount > 0 && !rs.running) {
         pendingBar.classList.remove("hidden");
         document.getElementById("pendingAiText").textContent = `${pendingCount} job${pendingCount === 1 ? "" : "s"} need AI filter`;
-        pendingBtn.textContent = rs.running && rs.stage === "ai_matching" ? "Filtering..." : `AI Filter (${pendingCount})`;
-        pendingBtn.disabled = Boolean(rs.running);
+        pendingBtn.textContent = `AI Filter (${pendingCount})`;
+        pendingBtn.disabled = false;
       } else {
         pendingBar.classList.add("hidden");
       }
@@ -800,20 +837,34 @@
         btn.disabled = true;
         btn.textContent = rs.stage === "ai_matching" ? "AI..." : "Fetching...";
         const via = rs.mode === "github_actions" ? "GitHub Workflow" : (rs.mode === "backend_ai" ? "Backend AI" : "Server");
-        banner.textContent = `${via}: ${rs.stage || "running"} (started ${rs.started_at || "now"})...`;
+        renderRunTicker(banner, `${via}: ${rs.stage || "running"} (started ${rs.started_at || "now"})...`, {});
         schedulePoll();
       } else {
         btn.disabled = false;
         btn.textContent = "Fetch";
         const last = s.last_run;
         if (rs.error_message) {
-          banner.textContent = `Last run failed: ${rs.error_message}`;
+          renderRunTicker(banner, `Last run failed: ${rs.error_message}`, {});
+        } else if (last) {
+          const counts = (last.source_counts && Object.keys(last.source_counts).length)
+            ? last.source_counts
+            : (rs.source_counts || {});
+          const summary = `Last: ${last.ran_at} · ${last.total_fetched} fetched · ${last.new_matched} qualified · ${s.not_matched || 0} skipped-AI`;
+          renderRunTicker(banner, summary, counts);
         } else {
-          banner.textContent = last
-            ? `Last: ${last.ran_at} · ${last.total_fetched} fetched · ${last.new_matched} qualified · ${s.not_matched || 0} skipped-AI`
-            : "No fetch run recorded yet. Tap 'Fetch' to start.";
+          renderRunTicker(banner, "No fetch run recorded yet. Tap 'Fetch' to start.", {});
         }
       }
+    }
+
+    function renderRunTicker(el, summaryText, sourceCounts) {
+      const entries = Object.entries(sourceCounts || {}).sort((a, b) => Number(b[1]) - Number(a[1]));
+      const pillsHtml = entries.map(([name, cnt]) =>
+        `<span class="ticker-pill">${esc(name)}: <b>${esc(cnt)}</b></span>`
+      ).join("");
+      const segHtml = `<span class="ticker-seg"><span>${esc(summaryText)}</span>${pillsHtml}</span>`;
+      const dur = Math.max(18, Math.min(55, 16 + entries.length * 2.2));
+      el.innerHTML = `<div class="ticker-track" style="animation-duration:${dur}s">${segHtml}${segHtml}</div>`;
     }
 
     async function triggerPendingAiFilter() {

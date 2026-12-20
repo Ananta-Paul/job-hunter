@@ -91,5 +91,42 @@
   },
   "remoteok": {
     "enabled": true
+  },
+  "apify": {
+    "enabled": true,
+    "mode": "run_async",
+    "timeout_secs": 300,
+    "poll_interval_secs": 5,
+    "actors": [
+      {
+        "name": "LinkedIn (Apify)",
+        "actor": "valig/linkedin-jobs-scraper",
+        "enabled": true,
+        "runs": [
+          { "keywords": "SAP CPI", "location": "India", "datePosted": "r604800", "limit": 25 },
+          { "keywords": "SAP Integration Suite", "location": "India", "datePosted": "r604800", "limit": 20 },
+          { "keywords": "React Next.js Node.js", "location": "India", "datePosted": "r604800", "limit": 20 }
+        ]
+      },
+      {
+        "name": "Naukri (Apify)",
+        "actor": "valig/naukri-jobs-scraper",
+        "enabled": true,
+        "runs": [
+          { "keywords": "SAP CPI", "location": "India", "jobAge": "7", "experience": 3, "limit": 25 },
+          { "keywords": "SAP PI PO", "location": "India", "jobAge": "7", "experience": 3, "limit": 20 },
+          { "keywords": "React Node.js", "location": "Kolkata", "jobAge": "7", "experience": 3, "limit": 20 }
+        ]
+      },
+      {
+        "name": "Indeed (Apify)",
+        "actor": "valig/indeed-jobs-scraper",
+        "enabled": true,
+        "runs": [
+          { "country": "in", "title": "SAP CPI", "location": "India", "datePosted": "7", "limit": 25 },
+          { "country": "in", "title": "Full Stack React Node", "location": "Remote", "datePosted": "7", "limit": 20 }
+        ]
+      }
+    ]
   }
 }

@@ -29,3 +29,5 @@ services:
         value: daily_fetch.yml
       - key: GITHUB_REF
         value: main
+      - key: APIFY_TOKEN
+        sync: false

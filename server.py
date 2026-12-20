@@ -168,6 +168,56 @@ def _sync_github_failure_if_needed(store: Any, state: dict[str, Any]) -> dict[st
     return state
 
 
+def _start_ai_filter_background(store: Any, pending_count: int) -> dict[str, Any]:
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    with _RUN_LOCK:
+        if _RUN_STATE["running"]:
+            return dict(_RUN_STATE)
+        _RUN_STATE.update(
+            {
+                "running": True,
+                "mode": "backend_ai",
+                "stage": "ai_matching",
+                "started_at": now,
+                "finished_at": None,
+                "ai_candidates": pending_count,
+                "ai_evaluated": 0,
+                "ai_rejected": 0,
+                "error_message": None,
+            }
+        )
+        snapshot = dict(_RUN_STATE)
+
+    if hasattr(store, "save_run_state"):
+        store.save_run_state(snapshot)
+
+    thread = threading.Thread(target=_execute_ai_filter_job, daemon=True)
+    thread.start()
+    return snapshot
+
+
+def _maybe_auto_trigger_ai(store: Any, state: dict[str, Any]) -> dict[str, Any]:
+    """Automatically kick off backend AI filtering when GitHub workflow finishes with pending jobs."""
+    if (
+        state.get("running")
+        or state.get("mode") != "github_actions"
+        or state.get("stage") != "fetched_pending_ai"
+        or not ai_is_configured()
+    ):
+        return state
+
+    pending = store.get_unfiltered_jobs(limit=250)
+    if not pending:
+        done_state = {**state, "stage": "completed"}
+        if hasattr(store, "save_run_state"):
+            store.save_run_state(done_state)
+        return done_state
+
+    return _start_ai_filter_background(store, len(pending))
+
+
 def _current_run_state(store: Any) -> dict[str, Any]:
     with _RUN_LOCK:
         mem_state = dict(_RUN_STATE)
@@ -176,7 +226,8 @@ def _current_run_state(store: Any) -> dict[str, Any]:
         return mem_state
     if mem_state.get("running") and mem_state.get("mode") != "github_actions":
         return mem_state
-    return _sync_github_failure_if_needed(store, db_state)
+    synced = _sync_github_failure_if_needed(store, db_state)
+    return _maybe_auto_trigger_ai(store, synced)
 
 
 def _extract_token(x_app_pin: str | None, authorization: str | None) -> str:
@@ -264,6 +315,7 @@ def _execute_fetch_job(fetch_only: bool = True) -> None:
                     "refreshed": result["refreshed"],
                     "ai_evaluated": result.get("ai_evaluated", 0),
                     "ai_rejected": result.get("ai_rejected", 0),
+                    "source_counts": result.get("source_counts", {}),
                     "errors": result["errors"],
                     "error_message": None,
                 }
@@ -505,7 +557,7 @@ def set_job_status(uid: str, body: StatusUpdate) -> dict[str, Any]:
 @app.post("/api/run", dependencies=[Depends(require_run_auth)])
 def trigger_run(
     local: bool = Query(default=False),
-    fetch_only: bool = Query(default=True),
+    fetch_only: bool | None = Query(default=None),
     target: Literal["auto", "server", "github"] = Query(default="auto"),
 ) -> dict[str, Any]:
     from datetime import datetime, timezone
@@ -556,6 +608,8 @@ def trigger_run(
             store.close()
         return {"started": True, "mode": "github_actions", "run_state": next_state}
 
+    run_fetch_only = (not ai_is_configured()) if fetch_only is None else fetch_only
+
     with _RUN_LOCK:
         if _RUN_STATE["running"]:
             return {"started": False, "mode": "local", "message": "Fetch already in progress", "run_state": dict(_RUN_STATE)}
@@ -569,16 +623,14 @@ def trigger_run(
             }
         )
 
-    thread = threading.Thread(target=_execute_fetch_job, args=(fetch_only,), daemon=True)
+    thread = threading.Thread(target=_execute_fetch_job, args=(run_fetch_only,), daemon=True)
     thread.start()
     with _RUN_LOCK:
         return {"started": True, "mode": "local", "run_state": dict(_RUN_STATE)}
 
 
-@app.post("/api/ai-filter", dependencies=[Depends(require_auth)])
+@app.post("/api/ai-filter", dependencies=[Depends(require_run_auth)])
 def trigger_ai_filter() -> dict[str, Any]:
-    from datetime import datetime, timezone
-
     store = create_job_store(DB_PATH)
     try:
         current = _current_run_state(store)
@@ -589,37 +641,18 @@ def trigger_ai_filter() -> dict[str, Any]:
                 "run_state": current,
             }
         pending = store.get_unfiltered_jobs(limit=250)
+        if not pending:
+            return {"started": False, "pending": 0, "message": "No jobs need AI filtering."}
+        if not ai_is_configured():
+            raise HTTPException(
+                status_code=400,
+                detail="GEMINI_API_KEY is not set on backend. Use Phone Gemini manual filter or configure GEMINI_API_KEY.",
+            )
+        next_state = _start_ai_filter_background(store, len(pending))
     finally:
         store.close()
 
-    if not pending:
-        return {"started": False, "pending": 0, "message": "No jobs need AI filtering."}
-
-    if not ai_is_configured():
-        raise HTTPException(
-            status_code=400,
-            detail="GEMINI_API_KEY is not set on backend. Use Phone Gemini manual filter or configure GEMINI_API_KEY.",
-        )
-
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-    with _RUN_LOCK:
-        _RUN_STATE.update(
-            {
-                "running": True,
-                "mode": "backend_ai",
-                "stage": "ai_matching",
-                "started_at": now,
-                "ai_candidates": len(pending),
-                "ai_evaluated": 0,
-                "ai_rejected": 0,
-                "error_message": None,
-            }
-        )
-
-    thread = threading.Thread(target=_execute_ai_filter_job, daemon=True)
-    thread.start()
-    with _RUN_LOCK:
-        return {"started": True, "mode": "backend_ai", "pending": len(pending), "run_state": dict(_RUN_STATE)}
+    return {"started": True, "mode": "backend_ai", "pending": len(pending), "run_state": next_state}
 
 
 @app.get("/api/unfiltered", dependencies=[Depends(require_auth)])

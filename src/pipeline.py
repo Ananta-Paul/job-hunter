@@ -55,7 +55,12 @@ def run_fetch_and_stage(
         },
     )
 
-    raw_jobs, errors = fetch_all(sources)
+    raw_jobs, errors = fetch_all(sources, source_counts_out=(sc := {}))
+    if hasattr(store, "purge_expired_skipped"):
+        store.purge_expired_skipped(days=7)
+    if not sc and raw_jobs:
+        for job in raw_jobs:
+            sc[job.source] = sc.get(job.source, 0) + 1
     scored_jobs = [score_job(job, profile) for job in raw_jobs]
     qualifying = [j for j in scored_jobs if j.keyword_score >= min_score]
 
@@ -83,7 +88,7 @@ def run_fetch_and_stage(
         refreshed = 0
 
     if finalize_state:
-        store.record_run(len(raw_jobs), 0, errors)
+        store.record_run(len(raw_jobs), 0, errors, source_counts=sc)
         _safe_save_state(
             store,
             {
@@ -98,6 +103,7 @@ def run_fetch_and_stage(
                 "refreshed": refreshed,
                 "ai_evaluated": 0,
                 "ai_rejected": 0,
+                "source_counts": sc,
                 "errors": errors,
                 "error_message": None,
             },
@@ -108,6 +114,7 @@ def run_fetch_and_stage(
         "fresh_candidates": fresh_candidates,
         "staged_unfiltered": newly_staged_count,
         "refreshed": refreshed,
+        "source_counts": sc,
         "errors": errors,
         "started_at": started,
     }
@@ -246,7 +253,7 @@ def run_job_pipeline(
     raw_jobs = phase1["raw_jobs"]
     new_jobs = phase2["new_jobs"]
 
-    store.record_run(len(raw_jobs), len(new_jobs), errors)
+    store.record_run(len(raw_jobs), len(new_jobs), errors, source_counts=phase1["source_counts"])
     _safe_save_state(
         store,
         {
@@ -262,6 +269,7 @@ def run_job_pipeline(
             "ai_candidates": phase2["ai_candidates"],
             "ai_evaluated": phase2["ai_evaluated"],
             "ai_rejected": phase2["ai_rejected"],
+            "source_counts": phase1["source_counts"],
             "errors": errors,
             "error_message": None,
         },
@@ -275,6 +283,7 @@ def run_job_pipeline(
         "ai_candidates": phase2["ai_candidates"],
         "ai_evaluated": phase2["ai_evaluated"],
         "ai_rejected": phase2["ai_rejected"],
+        "source_counts": phase1["source_counts"],
         "errors": errors,
     }
 
