@@ -895,12 +895,24 @@ def fetch_all(
     for name, fetched, err in _run_parallel(adapters, _exec_adapter, max_workers=6):
         if err:
             errors.append(err)
+            if name != "Apify Actors":
+                counts[name] = 0
             continue
         if name == "Apify Actors":
+            if os.getenv("APIFY_TOKEN", "").strip():
+                for actor_cfg in sources_cfg.get("apify", {}).get("actors", []):
+                    if actor_cfg.get("enabled", True):
+                        aname = (actor_cfg.get("name") or actor_cfg.get("actor") or "").strip()
+                        if aname:
+                            counts.setdefault(aname, 0)
             for job in fetched:
                 counts[job.source] = counts.get(job.source, 0) + 1
-        elif fetched:
-            counts[name] = len(fetched)
+        else:
+            key = name.lower().split()[0]
+            cfg_block = sources_cfg.get(key)
+            is_enabled = True if name == "Greenhouse MNCs" else (cfg_block.get("enabled", True) if isinstance(cfg_block, dict) else True)
+            if fetched or is_enabled:
+                counts[name] = len(fetched)
         all_jobs.extend(fetched)
 
     if source_counts_out is not None:

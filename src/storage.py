@@ -459,6 +459,12 @@ class JobStore:
                 last_run_dict["source_counts"] = json.loads(last_run_dict.get("source_counts") or "{}")
             except Exception:
                 last_run_dict["source_counts"] = {}
+        stored_counts = {
+            r["source"]: int(r["cnt"])
+            for r in self.conn.execute(
+                "SELECT source, COUNT(*) AS cnt FROM jobs WHERE filter_status = 'filtered' GROUP BY source"
+            ).fetchall()
+        }
         return {
             "total": int((row["total"] if row else 0) or 0),
             "open": int((row["open_count"] if row else 0) or 0),
@@ -468,6 +474,7 @@ class JobStore:
             "kolkata_open": int((row["kolkata_open"] if row else 0) or 0),
             "pending_ai": int(pending_ai or 0),
             "not_matched": int(not_matched or 0),
+            "source_counts": stored_counts,
             "last_run": last_run_dict,
         }
 
@@ -1024,6 +1031,16 @@ class MongoJobStore:
         pending_ai = self.jobs_col.count_documents({"filter_status": "not_filtered"})
         not_matched = self.seen_col.count_documents({})
         last_run = self.runs_col.find_one({}, {"_id": 0}, sort=[("ran_at", DESCENDING)])
+        stored_counts = {
+            doc["_id"]: int(doc["cnt"])
+            for doc in self.jobs_col.aggregate(
+                [
+                    {"$match": f},
+                    {"$group": {"_id": "$source", "cnt": {"$sum": 1}}},
+                ]
+            )
+            if doc.get("_id")
+        }
         return {
             "total": int(total),
             "open": int(open_count),
@@ -1033,6 +1050,7 @@ class MongoJobStore:
             "kolkata_open": int(kolkata_open),
             "pending_ai": int(pending_ai),
             "not_matched": int(not_matched),
+            "source_counts": stored_counts,
             "last_run": last_run,
         }
 
