@@ -1,4 +1,5 @@
 {
+  "max_age_hours": 24,
   "search_queries": [
     "SAP CPI",
     "SAP Integration",
@@ -103,9 +104,12 @@
         "actor": "valig/linkedin-jobs-scraper",
         "enabled": true,
         "runs": [
-          { "keywords": "SAP CPI", "location": "India", "datePosted": "r604800", "limit": 25 },
-          { "keywords": "SAP Integration Suite", "location": "India", "datePosted": "r604800", "limit": 20 },
-          { "keywords": "React Next.js Node.js", "location": "India", "datePosted": "r604800", "limit": 20 }
+          {
+            "datePosted": "r86400",
+            "keywords": "\"SAP CPI\" OR \"SAP Cloud Integration\" OR \"SAP PI/PO\"",
+            "limit": 75,
+            "location": "India"
+          }
         ]
       },
       {
@@ -113,9 +117,14 @@
         "actor": "valig/naukri-jobs-scraper",
         "enabled": true,
         "runs": [
-          { "keywords": "SAP CPI", "location": "India", "jobAge": "7", "experience": 3, "limit": 25 },
-          { "keywords": "SAP PI PO", "location": "India", "jobAge": "7", "experience": 3, "limit": 20 },
-          { "keywords": "React Node.js", "location": "Kolkata", "jobAge": "7", "experience": 3, "limit": 20 }
+          {
+            "experience": 3,
+            "jobAge": "1",
+            "keywords": "SAP CPI , SAP Cloud Integration,SAP PI PO",
+            "limit": 50,
+            "location": "India",
+            "sort": "r"
+          }
         ]
       },
       {
@@ -123,8 +132,12 @@
         "actor": "valig/indeed-jobs-scraper",
         "enabled": true,
         "runs": [
-          { "country": "in", "title": "SAP CPI", "location": "India", "datePosted": "7", "limit": 25 },
-          { "country": "in", "title": "Full Stack React Node", "location": "Remote", "datePosted": "7", "limit": 20 }
+          {
+            "country": "in",
+            "datePosted": "1",
+            "limit": 50,
+            "title": "SAP CPI , SAP Cloud Integration,SAP PI PO"
+          }
         ]
       }
     ]

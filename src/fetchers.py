@@ -1,8 +1,11 @@
 """Job portal fetchers using verified public APIs and career feeds."""
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import logging
 import os
+import re
 import threading
 import time
 from typing import Any, Callable
@@ -853,11 +856,73 @@ def fetch_apify(cfg: dict[str, Any]) -> list[JobRecord]:
     return results
 
 
+def is_within_max_age(posted_at: str, max_age_hours: int, now: datetime | None = None) -> bool:
+    """Return True if posted_at is missing/unparseable or within `max_age_hours` of now."""
+    if max_age_hours <= 0:
+        return True
+    raw = (posted_at or "").strip()
+    if not raw:
+        return True
+
+    ref = now or datetime.now(timezone.utc)
+    cutoff = ref - timedelta(hours=max_age_hours)
+    low = raw.lower()
+
+    # Relative phrasing ("Posted Today", "3 hours ago", "Yesterday", "Posted 2 Days Ago", "30+ days ago")
+    if any(tok in low for tok in ("today", "just now", "minute", "hour", "moments ago")):
+        m_hr = re.search(r"(\d+)\s*\+?\s*hour", low)
+        return True if not m_hr else int(m_hr.group(1)) <= max_age_hours
+    if "yesterday" in low:
+        return max_age_hours >= 24
+    m_days = re.search(r"(\d+)\s*\+?\s*day", low)
+    if m_days:
+        return int(m_days.group(1)) * 24 <= max_age_hours
+    if any(tok in low for tok in ("week", "month", "year")):
+        return False
+
+    # Unix epoch seconds/ms
+    if re.fullmatch(r"\d{10,13}", raw):
+        ts = int(raw[:10])
+        return datetime.fromtimestamp(ts, tz=timezone.utc) >= cutoff
+
+    # ISO 8601 with or without time
+    iso_candidate = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    try:
+        dt = datetime.fromisoformat(iso_candidate)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        if "T" in raw or ":" in raw:
+            return dt >= cutoff
+        return dt.date() >= cutoff.date()
+    except ValueError:
+        pass
+
+    # RFC 2822 (RSS pubDate)
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt >= cutoff
+    except Exception:
+        pass
+
+    # Human date formats like "Dec 20, 2026" or "December 20, 2026"
+    for fmt in ("%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%Y/%m/%d"):
+        try:
+            dt = datetime.strptime(raw, fmt).replace(tzinfo=timezone.utc)
+            return dt.date() >= cutoff.date()
+        except ValueError:
+            continue
+
+    return True
+
+
 def fetch_all(
     sources_cfg: dict[str, Any],
     source_counts_out: dict[str, int] | None = None,
 ) -> tuple[list[JobRecord], list[str]]:
     """Run every configured fetcher concurrently where beneficial and collect jobs + errors."""
+    max_age_hours = int(sources_cfg.get("max_age_hours", 0) or 0)
     adapters = [
         ("IBM Careers", lambda: fetch_ibm(sources_cfg.get("ibm", {}))),
         ("Amazon Jobs", lambda: fetch_amazon(sources_cfg.get("amazon", {}))),
@@ -885,6 +950,8 @@ def fetch_all(
         name, fn = item
         try:
             fetched = fn()
+            if max_age_hours > 0:
+                fetched = [j for j in fetched if is_within_max_age(j.posted_at, max_age_hours)]
             LOGGER.info("Fetched %d jobs from %s", len(fetched), name)
             return name, fetched, None
         except Exception as exc:

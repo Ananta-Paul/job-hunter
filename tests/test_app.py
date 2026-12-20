@@ -778,6 +778,21 @@ class StorageAndServerTests(unittest.TestCase):
             finally:
                 server.DB_PATH = orig_db
 
+    def test_max_age_hours_filter(self) -> None:
+        from datetime import datetime, timezone
+        from src.fetchers import is_within_max_age
+
+        ref = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
+        self.assertTrue(is_within_max_age("", 24, now=ref))
+        self.assertTrue(is_within_max_age("2026-12-20T06:00:00Z", 24, now=ref))
+        self.assertFalse(is_within_max_age("2026-12-18T12:00:00Z", 24, now=ref))
+        self.assertTrue(is_within_max_age("2026-12-19", 24, now=ref))
+        self.assertFalse(is_within_max_age("2026-12-17", 24, now=ref))
+        self.assertTrue(is_within_max_age("Posted Today", 24, now=ref))
+        self.assertTrue(is_within_max_age("5 hours ago", 24, now=ref))
+        self.assertFalse(is_within_max_age("Posted 3 Days Ago", 24, now=ref))
+        self.assertFalse(is_within_max_age("2 weeks ago", 24, now=ref))
+
 
 if __name__ == "__main__":
     unittest.main()
