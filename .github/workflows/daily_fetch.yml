@@ -40,11 +40,3 @@ jobs:
             exit 1
           fi
           python run_daily.py --fetch-only
-
-      - name: Trigger Render AI filter immediately (if configured)
-        if: ${{ secrets.RENDER_APP_URL != '' && secrets.CRON_SECRET != '' }}
-        continue-on-error: true
-        run: |
-          curl -fsS --retry 2 --retry-delay 5 --max-time 30 \
-            -X POST "${{ secrets.RENDER_APP_URL }}/api/ai-filter" \
-            -H "Authorization: Bearer ${{ secrets.CRON_SECRET }}"

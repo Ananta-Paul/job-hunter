@@ -1,0 +1,26 @@
+name: Render Keep-Alive (Active Hours IST)
+
+on:
+  schedule:
+    - cron: "30,42,54 2 * * *"  # 08:00 - 08:24 AM IST
+    - cron: "*/12 3-17 * * *"   # 08:30 AM - 11:18 PM IST (every 12 min)
+  workflow_dispatch:
+
+concurrency:
+  group: render-keep-alive
+  cancel-in-progress: true
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping Render /health endpoint
+        env:
+          RENDER_APP_URL: ${{ secrets.RENDER_APP_URL }}
+        run: |
+          if [ -z "$RENDER_APP_URL" ]; then
+            echo "RENDER_APP_URL secret not set; skipping keep-alive ping."
+            exit 0
+          fi
+          curl -fsS --retry 1 --max-time 50 "${RENDER_APP_URL%/}/health"

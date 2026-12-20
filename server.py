@@ -198,22 +198,24 @@ def _start_ai_filter_background(store: Any, pending_count: int) -> dict[str, Any
     return snapshot
 
 
-def _maybe_auto_trigger_ai(store: Any, state: dict[str, Any]) -> dict[str, Any]:
-    """Automatically kick off backend AI filtering when GitHub workflow finishes with pending jobs."""
-    if (
-        state.get("running")
-        or state.get("mode") != "github_actions"
-        or state.get("stage") != "fetched_pending_ai"
-        or not ai_is_configured()
-    ):
+def _maybe_auto_trigger_ai(store: Any, state: dict[str, Any], mem_running: bool) -> dict[str, Any]:
+    """Auto-start (or resume after Render spin-down) backend AI filter when GitHub jobs await AI."""
+    if not ai_is_configured():
+        return state
+
+    stale_backend_ai = state.get("running") and state.get("mode") == "backend_ai" and not mem_running
+    github_pending = not state.get("running") and state.get("mode") == "github_actions"
+    if not stale_backend_ai and not github_pending:
         return state
 
     pending = store.get_unfiltered_jobs(limit=250)
     if not pending:
-        done_state = {**state, "stage": "completed"}
-        if hasattr(store, "save_run_state"):
-            store.save_run_state(done_state)
-        return done_state
+        if state.get("stage") != "completed" or stale_backend_ai:
+            done_state = {**state, "running": False, "stage": "completed"}
+            if hasattr(store, "save_run_state"):
+                store.save_run_state(done_state)
+            return done_state
+        return state
 
     return _start_ai_filter_background(store, len(pending))
 
@@ -221,13 +223,14 @@ def _maybe_auto_trigger_ai(store: Any, state: dict[str, Any]) -> dict[str, Any]:
 def _current_run_state(store: Any) -> dict[str, Any]:
     with _RUN_LOCK:
         mem_state = dict(_RUN_STATE)
+    mem_running = bool(mem_state.get("running"))
     db_state = store.get_run_state() if hasattr(store, "get_run_state") else None
     if not db_state:
         return mem_state
-    if mem_state.get("running") and mem_state.get("mode") != "github_actions":
+    if mem_running and mem_state.get("mode") != "github_actions":
         return mem_state
     synced = _sync_github_failure_if_needed(store, db_state)
-    return _maybe_auto_trigger_ai(store, synced)
+    return _maybe_auto_trigger_ai(store, synced, mem_running)
 
 
 def _extract_token(x_app_pin: str | None, authorization: str | None) -> str:
